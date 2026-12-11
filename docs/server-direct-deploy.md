@@ -109,7 +109,7 @@ location ~ ^/monitor/calls/[0-9a-f]{32}/stop$ {
     proxy_buffering off;
 }
 
-location ^~ /monitor/ {
+location /monitor/ {
     limit_except GET { deny all; }
     limit_req zone=gb_monitor_read burst=10 nodelay;
 
