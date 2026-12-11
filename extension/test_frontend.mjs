@@ -3797,6 +3797,7 @@ function makeDoc(...cards) {
 
 // ---------- 测试 22：远程监控模式（灵动岛实时流光 + 停止远程命令可用；权限/审批/工作区/路径打开均置灰禁用） ----------
 {
+  setUiLangPref("zh-CN", { persistLocal: false, silent: true });
   const composer = new MockElement("div", { "data-gemini-bridge-composer": "1" });
   composer._rect = { left: 320, top: 760, width: 720, height: 64, right: 1040, bottom: 824 };
   const doc = makeDoc(composer);
@@ -3862,6 +3863,7 @@ function makeDoc(...cards) {
     lastToolCall: null,
     ownerNotes: [],
     chatSessions: [],
+    uiLanguage: { pref: "auto", effective: "en", supported: ["en", "zh-CN"] },
   };
 
   const remoteApprovals = [
@@ -3932,8 +3934,10 @@ function makeDoc(...cards) {
     const topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
     const bottomShadow = doc.querySelector('[data-gemini-bridge-host="bottom"]')._shadow;
 
-    // 1) 灵动岛状态与远程标签 + 停止远程命令可用
-    assert.ok(bottomShadow.querySelector(".gb-remote-badge"), "远程监控模式应展示远程标签");
+    // 1) 灵动岛状态与远程标签 + 停止远程命令可用，且不被远端英文 locale 覆盖界面语言
+    const badge = bottomShadow.querySelector(".gb-remote-badge");
+    assert.ok(badge, "远程监控模式应展示远程标签");
+    assert.equal(badge.textContent, "远程", "远程监控模式不应被服务端默认英文 locale 覆盖中文界面");
     assert.equal(bottomShadow.querySelector('[data-action="open-notes"]'), null, "远程监控模式不应显示中途插话入口");
     const stopBtn = bottomShadow.querySelector(".gb-stop-pill");
     assert.ok(stopBtn && !stopBtn.disabled, "运行中的远程命令应渲染可点击的停止按钮");

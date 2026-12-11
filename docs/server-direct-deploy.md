@@ -97,7 +97,7 @@ limit_req_zone $binary_remote_addr zone=gb_monitor_read:10m rate=5r/s;
 limit_req_zone $binary_remote_addr zone=gb_monitor_stop:10m rate=1r/s;
 
 # 443 server {} 块
-location ~ ^/monitor/calls/[0-9a-f]{32}/stop$ {
+location ~ "^/monitor/calls/[0-9a-f]{32}/stop$" {
     limit_except POST { deny all; }
     limit_req zone=gb_monitor_stop burst=3 nodelay;
     client_max_body_size 1k;

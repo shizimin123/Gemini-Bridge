@@ -1106,9 +1106,6 @@ async function refreshAll(resetDraft = false, silent = false) {
       if (typeof deskInfo.alwaysOnTop === "boolean") state.alwaysOnTop = deskInfo.alwaysOnTop;
       syncDesktopFormFromInfo(deskInfo, false);
     }
-    if (dash?.uiLanguage) {
-      syncLangFromDashboard(dash.uiLanguage);
-    }
     state.dashboard = dash;
     state.transportError = null;
     state.transportCode = null;
@@ -1221,34 +1218,18 @@ function setupControls() {
     applyTheme(next);
   });
 
-  $("lang-toggle")?.addEventListener("click", async () => {
-    const idx = LANG_CYCLE.indexOf(getLangPref());
-    const next = LANG_CYCLE[(idx + 1) % LANG_CYCLE.length];
-    setLangPref(next);
-    applyDomI18n();
-    renderLangButton();
-    renderAll();
-    const currentName = next === "auto" ? t("lang.auto") : next === "en" ? "English" : "简体中文";
-    try {
-      const res = await setLanguage(next);
-      if (res?.uiLanguage) syncLangFromDashboard(res.uiLanguage);
-      applyDomI18n();
-      renderLangButton();
-      renderAll();
-      showToast(t("lang.saved", { current: currentName }));
-    } catch (err) {
-      showToast(err?.message || t("lang.saveFailed"), "error");
-    }
-  });
+  // 侧边栏恒定使用简体中文，避免与远端服务器默认英文 locale 反复来回切换
+  setLangPref("zh-CN", { persistLocal: false, silent: true });
+  applyDomI18n();
+  const langToggleBtn = $("lang-toggle");
+  if (langToggleBtn) langToggleBtn.hidden = true;
 
   onLangChange(() => {
+    if (getLang() !== "zh-CN") {
+      setLangPref("zh-CN", { persistLocal: false, silent: true });
+    }
     applyDomI18n();
-    renderLangButton();
     renderAll();
-  });
-  loadCachedLangPref().then(() => {
-    applyDomI18n();
-    renderLangButton();
   });
 
   $("refresh-btn").addEventListener("click", () => refreshAll(false));

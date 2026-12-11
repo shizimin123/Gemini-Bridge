@@ -10926,7 +10926,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     try {
       const dash = await transport.getDashboard();
       state.dashboard = dash;
-      if (dash?.uiLanguage) syncLangFromDashboard(dash.uiLanguage);
+      if (dash?.uiLanguage && dash?.mode !== "remote-monitor") syncLangFromDashboard(dash.uiLanguage);
       state.transportError = null;
       state.transportCode = null;
 
