@@ -675,6 +675,7 @@ def _resolve_tunnel_context(mode, args, port, *, directory=None):
 
 
 def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_tunnel=None):
+    from .monitor import monitor_enabled_from_env
     from .owner_auth import ensure_secret_url_token
     from .service import server
 
@@ -727,11 +728,13 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
             nonce = secrets.token_urlsafe(24)
             secret_token = ensure_secret_url_token(directory) if auth_mode == "secret-url" else None
             mcp_path = f"/mcp/{secret_token}" if secret_token else "/mcp"
+            enable_monitor = bool(getattr(args, "enable_monitor", False) or monitor_enabled_from_env())
             service = server(
                 directory, port, origin, power=args.enable_power,
                 plugins=[] if args.no_plugins else args.plugin, nonce=nonce,
                 auth_mode=auth_mode, secret_token=secret_token,
                 approval_wait=getattr(args, "approval_wait", None),
+                monitor=enable_monitor,
             )
             runtime = directory / "runtime.json"
             write_json(runtime, {
@@ -949,6 +952,8 @@ def main(argv=None):
     allow.add_argument("project")
     allow.add_argument("--connection", help="Apply to one connection id (default: every paired connection)")
     allow.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt")
+    mon_tok = commands.add_parser("monitor-token", help="Show or rotate the 256-bit remote monitor Bearer token")
+    mon_tok.add_argument("--rotate", action="store_true", help="Generate a new monitor token and invalidate the previous one")
     install = commands.add_parser("install-host", help="Register the user-level browser native host")
     install.add_argument("--chrome-id", action="append", default=[], help="Chromium extension ID; repeat for multiple IDs")
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
@@ -966,6 +971,12 @@ def main(argv=None):
         selected.add_argument("--no-plugins", action="store_true")
         selected.add_argument("--plugin", action="append", help="Enable only the named installed plugins")
         serve.add_argument("--enable-power", action="store_true", help="Enable the optional Linux logind tools")
+        if name == "serve":
+            serve.add_argument(
+                "--enable-monitor",
+                action="store_true",
+                help="Enable authenticated read-only /monitor/* HTTP endpoints plus remote command stop (env GEMINI_BRIDGE_MONITOR=1)",
+            )
         serve.add_argument("--origin", help="Public HTTPS origin for reverse proxy or Cloudflare Named Tunnel")
         serve.add_argument(
             "--auth",
@@ -1033,6 +1044,10 @@ def main(argv=None):
                 if answer.strip() != args.project:
                     parser.exit(1, "Aborted.\n")
             apply_policy(directory, args)
+        elif args.command == "monitor-token":
+            from .monitor import ensure_monitor_token
+
+            print(ensure_monitor_token(directory, rotate=bool(args.rotate)))
         elif args.command == "install-host":
             from .install_host import install as register
 

@@ -397,6 +397,22 @@ export function renderSetupGuide(state, handlers) {
   const hostCmd = formatInstallCommand({ isWindows: win, extId });
   const sampleProj = sampleProjectPath(win);
 
+  const isRemoteErr =
+    state.transportCode === "remote_not_configured" ||
+    state.transportCode === "remote_auth_failed" ||
+    state.transportCode === "remote_unreachable" ||
+    state.transportCode === "remote_error";
+  if (isRemoteErr) {
+    const card = el("section", { class: "setup-card", "aria-label": t("remote.setupTitle") }, [
+      el("h3", { class: "setup-title", text: t("remote.setupTitle") }),
+      el("p", { class: "setup-desc", text: state.transportError || t("remote.setupDesc") }),
+    ]);
+    const retryBtn = el("button", { type: "button", class: "btn btn-primary", text: t("setup.retry") });
+    retryBtn.addEventListener("click", () => handlers.onRefreshAll());
+    card.append(el("div", { class: "setup-foot" }, [retryBtn]));
+    return card;
+  }
+
   let title;
   let desc;
   let steps;
@@ -648,13 +664,19 @@ export function renderApprovalsPanel(container, state, handlers) {
     const foot = el("div", { class: "approval-foot" }, [timeNode]);
 
     if (item.status === "pending") {
+      const isRemote = state.dashboard?.mode === "remote-monitor";
+      const decideDisabled = busy || isRemote;
+      const disabledTip = isRemote ? t("remote.approvalDisabledHint") : null;
       const allowOnceBtn = el("button", {
         type: "button",
-        class: "btn btn-primary",
-        disabled: busy,
+        class: isRemote ? "btn btn-primary remote-disabled" : "btn btn-primary",
+        disabled: decideDisabled,
+        title: disabledTip,
         text: busy ? t("approvals.submitting") : t("approval.allowOnce"),
       });
-      allowOnceBtn.addEventListener("click", () => handlers.onDecideApproval(item.id, "allow_once"));
+      allowOnceBtn.addEventListener("click", () => {
+        if (!decideDisabled) handlers.onDecideApproval(item.id, "allow_once");
+      });
 
       const rawAllowOpts = Array.isArray(item.allowOptions)
         ? item.allowOptions.filter((o) => o && typeof o.decision === "string" && typeof o.label === "string")
@@ -663,20 +685,22 @@ export function renderApprovalsPanel(container, state, handlers) {
       if (rawAllowOpts.length >= 2) {
         const chosen = state.allowChoiceById?.get(item.id);
         const selectedOpt = rawAllowOpts.find((o) => o.decision === chosen) || rawAllowOpts[0];
-        const menuOpen = state.allowMenuItemId === item.id;
+        const menuOpen = !isRemote && state.allowMenuItemId === item.id;
         const mainBtn = el("button", {
           type: "button",
-          class: "split-btn-main",
-          disabled: busy,
-          title: selectedOpt.hint || selectedOpt.label,
+          class: isRemote ? "split-btn-main remote-disabled" : "split-btn-main",
+          disabled: decideDisabled,
+          title: disabledTip || selectedOpt.hint || selectedOpt.label,
           text: selectedOpt.label,
         });
-        mainBtn.addEventListener("click", () => handlers.onDecideApproval(item.id, selectedOpt.decision));
+        mainBtn.addEventListener("click", () => {
+          if (!decideDisabled) handlers.onDecideApproval(item.id, selectedOpt.decision);
+        });
         const caretBtn = el("button", {
           type: "button",
-          class: "split-btn-caret",
-          disabled: busy,
-          title: t("approvals.splitScopeTitle"),
+          class: isRemote ? "split-btn-caret remote-disabled" : "split-btn-caret",
+          disabled: decideDisabled,
+          title: disabledTip || t("approvals.splitScopeTitle"),
           "aria-label": t("approvals.splitScopeAria"),
           "aria-haspopup": "menu",
           "aria-expanded": String(menuOpen),
@@ -684,7 +708,7 @@ export function renderApprovalsPanel(container, state, handlers) {
         });
         caretBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          handlers.onToggleAllowMenu?.(item.id);
+          if (!decideDisabled) handlers.onToggleAllowMenu?.(item.id);
         });
         const splitWrap = el("div", { class: "split-btn-wrap" }, [
           el("div", { class: "split-btn" }, [mainBtn, caretBtn]),
@@ -722,21 +746,26 @@ export function renderApprovalsPanel(container, state, handlers) {
         const onlyOpt = rawAllowOpts[0];
         allowMultiNode = el("button", {
           type: "button",
-          class: "btn btn-tonal",
-          disabled: busy,
-          title: onlyOpt.hint || onlyOpt.label,
+          class: isRemote ? "btn btn-tonal remote-disabled" : "btn btn-tonal",
+          disabled: decideDisabled,
+          title: disabledTip || onlyOpt.hint || onlyOpt.label,
           text: onlyOpt.label,
         });
-        allowMultiNode.addEventListener("click", () => handlers.onDecideApproval(item.id, onlyOpt.decision));
+        allowMultiNode.addEventListener("click", () => {
+          if (!decideDisabled) handlers.onDecideApproval(item.id, onlyOpt.decision);
+        });
       }
 
       const denyBtn = el("button", {
         type: "button",
-        class: "btn btn-danger",
-        disabled: busy,
+        class: isRemote ? "btn btn-danger remote-disabled" : "btn btn-danger",
+        disabled: decideDisabled,
+        title: disabledTip,
         text: t("approval.deny"),
       });
-      denyBtn.addEventListener("click", () => handlers.onDecideApproval(item.id, "deny"));
+      denyBtn.addEventListener("click", () => {
+        if (!decideDisabled) handlers.onDecideApproval(item.id, "deny");
+      });
 
       foot.append(el("div", { class: "btn-group" }, [allowOnceBtn, allowMultiNode, denyBtn]));
     } else if (item.status === "running") {
@@ -753,7 +782,7 @@ export function renderApprovalsPanel(container, state, handlers) {
     }
   }
 
-  if (handlers?.onEnqueueNote) {
+  if (handlers?.onEnqueueNote && state.dashboard?.mode !== "remote-monitor") {
     container.append(renderOwnerNotesSection(state, handlers));
   }
 }
@@ -999,6 +1028,7 @@ export function renderPermissionsPanel(container, state, handlers) {
   }
 
   const dash = state.dashboard;
+  const isRemote = dash.mode === "remote-monitor";
   const notInstalled = dash.enforcement !== "active";
   if (notInstalled) {
     container.append(
@@ -1006,6 +1036,14 @@ export function renderPermissionsPanel(container, state, handlers) {
         class: "policy-notice",
         "data-tone": "preview",
         text: t("perm.notEnforcedBanner"),
+      })
+    );
+  } else if (isRemote) {
+    container.append(
+      el("div", {
+        class: "policy-notice",
+        "data-tone": "info",
+        text: t("remote.policyDisabledHint"),
       })
     );
   }
@@ -1032,7 +1070,7 @@ export function renderPermissionsPanel(container, state, handlers) {
 
   const plugins = Array.isArray(dash.plugins) ? dash.plugins : [];
   const isSaving = state.policySaveState === "saving";
-  const controlsDisabled = isSaving;
+  const controlsDisabled = isSaving || isRemote;
 
   if (dash.projects.length > 1) {
     const projSelect = el("select", { id: "perm-proj-select" });
@@ -1099,10 +1137,11 @@ export function renderPermissionsPanel(container, state, handlers) {
     "button",
     {
       type: "button",
-      class: "mode-card",
+      class: isRemote ? "mode-card remote-disabled" : "mode-card",
       role: "radio",
       "aria-checked": String(simpleMode === "approve"),
       disabled: controlsDisabled,
+      title: isRemote ? t("remote.policyDisabledHint") : null,
     },
     [
       el("span", { class: "mode-card-title" }, [
@@ -1112,17 +1151,20 @@ export function renderPermissionsPanel(container, state, handlers) {
       el("span", { class: "mode-card-desc", text: t("perm.modeApproveDesc") }),
     ]
   );
-  approveCard.addEventListener("click", () => handlers.onApplyApproveMode());
+  approveCard.addEventListener("click", () => {
+    if (!controlsDisabled) handlers.onApplyApproveMode();
+  });
 
   const autoCard = el(
     "button",
     {
       type: "button",
-      class: "mode-card",
+      class: isRemote ? "mode-card remote-disabled" : "mode-card",
       role: "radio",
       "aria-checked": String(simpleMode === "auto"),
       "data-danger": "true",
       disabled: controlsDisabled,
+      title: isRemote ? t("remote.policyDisabledHint") : null,
     },
     [
       el("span", { class: "mode-card-title" }, [
@@ -1136,7 +1178,7 @@ export function renderPermissionsPanel(container, state, handlers) {
     ]
   );
   autoCard.addEventListener("click", () => {
-    if (simpleMode === "auto") return;
+    if (controlsDisabled || simpleMode === "auto") return;
     handlers.onRequestAutoAll();
   });
 
@@ -1356,11 +1398,14 @@ export function renderPermissionsPanel(container, state, handlers) {
   const actions = el("div", { class: "save-bar-actions" });
   const saveBtn = el("button", {
     type: "button",
-    class: "btn btn-primary",
-    disabled: notInstalled || isSaving || !state.policyDirty,
+    class: isRemote ? "btn btn-primary remote-disabled" : "btn btn-primary",
+    disabled: isRemote || notInstalled || isSaving || !state.policyDirty,
+    title: isRemote ? t("remote.policyDisabledHint") : null,
     text: notInstalled ? t("perm.btnPreviewOnly") : isSaving ? t("perm.btnSaving") : t("perm.btnSave"),
   });
-  saveBtn.addEventListener("click", () => handlers.onSavePolicy());
+  saveBtn.addEventListener("click", () => {
+    if (!isRemote) handlers.onSavePolicy();
+  });
   actions.append(saveBtn);
 
   if (state.policyDirty && !isSaving) {
@@ -1468,7 +1513,9 @@ export function renderOverviewPanel(container, state, handlers) {
 
   const activeConnId = state.selectedConnectionId || dash.connections[0]?.id || "";
 
+  const isRemote = dash.mode === "remote-monitor";
   const canRemove =
+    !isRemote &&
     Boolean(dash?.capabilities?.workspaceRemove || state.desktopInfo) &&
     typeof handlers?.onConfirmRemoveProject === "function";
 
@@ -1530,17 +1577,19 @@ export function renderOverviewPanel(container, state, handlers) {
       cancelBtn.addEventListener("click", () => handlers.onCancelRemoveProject());
       actions.append(confirmBtn, cancelBtn);
     } else {
-      if (canRemove) {
+      if (canRemove || isRemote) {
         const removeBtn = el("button", {
           type: "button",
-          class: "btn btn-danger",
+          class: isRemote ? "btn btn-danger remote-disabled" : "btn btn-danger",
           "data-action": "remove-workspace",
           "data-project-id": project.id,
-          disabled: Boolean(state.removingProjectId),
-          title: t("overview.removeTitle", { id: project.id }),
+          disabled: isRemote || Boolean(state.removingProjectId),
+          title: isRemote ? t("remote.workspaceDisabledHint") : t("overview.removeTitle", { id: project.id }),
           text: t("overview.remove"),
         });
-        removeBtn.addEventListener("click", () => handlers.onRequestRemoveProject(project.id));
+        removeBtn.addEventListener("click", () => {
+          if (!isRemote) handlers.onRequestRemoveProject(project.id);
+        });
         actions.append(removeBtn);
       }
       const configBtn = el("button", {

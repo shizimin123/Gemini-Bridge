@@ -566,6 +566,8 @@ function makeDoc(...cards) {
   const cr = JSON.parse(fs.readFileSync(path.join(extDir, "manifest.chromium.json"), "utf8"));
   assert.ok(ff.permissions.includes("storage"), "Firefox manifest 应包含 storage 权限");
   assert.ok(cr.permissions.includes("storage"), "Chromium manifest 应包含 storage 权限");
+  assert.ok(ff.optional_host_permissions?.includes("https://*/*"), "Firefox manifest 应声明可选 HTTPS 权限");
+  assert.ok(cr.optional_host_permissions?.includes("https://*/*"), "Chromium manifest 应声明可选 HTTPS 权限");
 }
 
 // ---------- 测试 4：页内控制台实跑（activeCalls -> lastToolCall 光晕状态机 + 抽屉暂停 + 自定义例外） ----------
@@ -3793,4 +3795,192 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple)");
+// ---------- 测试 22：远程监控模式（灵动岛实时流光 + 停止远程命令可用；权限/审批/工作区/路径打开均置灰禁用） ----------
+{
+  const composer = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+  composer._rect = { left: 320, top: 760, width: 720, height: 64, right: 1040, bottom: 824 };
+  const doc = makeDoc(composer);
+  const reply = new MockElement("model-response");
+  const para = new MockElement("p");
+  const codeNode = new MockElement("code", {}, "/workspace/demo/README.md");
+  para.append(codeNode);
+  reply.append(para);
+  doc.body.append(reply);
+
+  const remoteDash = {
+    service: { state: "ready", version: "0.2.2", port: 47645, origin: "https://gb.example.test" },
+    registry: "ready",
+    enforcement: "active",
+    mode: "remote-monitor",
+    plugins: [],
+    capabilities: {
+      command: true,
+      stopCall: true,
+      policyEdit: false,
+      approvalDecide: false,
+      workspaceAdd: false,
+      workspaceRemove: false,
+      workspacePick: false,
+      pathReveal: false,
+      fileCards: false,
+      ownerNotes: false,
+      sessionTickets: false,
+      sessionModes: false,
+      uiLanguage: true,
+    },
+    connections: [{ id: "conn_1", label: "Gemini" }],
+    projects: [{ id: "demo", path: "/workspace/demo", tasks: ["test"], isDefault: true }],
+    policies: [
+      {
+        projectId: "demo",
+        revision: 1,
+        policy: {
+          connectionId: "conn_1",
+          read: "allow",
+          write: "allow",
+          delete: "allow",
+          push: "allow",
+          power: "deny",
+          command: "allow",
+          commandAllowPrefixes: [],
+          tasks: { test: "allow" },
+          plugins: {},
+        },
+      },
+    ],
+    pendingCount: 1,
+    activeCalls: [
+      {
+        id: "0123456789abcdef0123456789abcdef",
+        action: "run_command",
+        projectId: "demo",
+        startedAt: new Date().toISOString(),
+        summary: "sleep 30",
+        stoppable: true,
+      },
+    ],
+    lastToolCall: null,
+    ownerNotes: [],
+    chatSessions: [],
+  };
+
+  const remoteApprovals = [
+    {
+      id: "apr_remote_1",
+      connectionId: "conn_1",
+      source: "Gemini",
+      projectId: "demo",
+      action: "write_file",
+      targets: ["/workspace/demo/a.txt"],
+      impact: "写入 1 个文件",
+      allowOptions: [{ decision: "allow_all", label: "允许全部" }],
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 300000).toISOString(),
+      status: "pending",
+    },
+  ];
+
+  const stoppedIds = [];
+  let decidedCount = 0;
+  let savedCount = 0;
+  let revealedCount = 0;
+  const ov = mountGeminiBridgeOverlay({
+    shadowMode: "open",
+    transport: {
+      mode: "extension",
+      browserKind: "chromium",
+      getDashboard: async () => structuredClone(remoteDash),
+      listApprovals: async () => ({ items: structuredClone(remoteApprovals), nextCursor: null }),
+      listActivity: async () => ({
+        items: [
+          {
+            id: "1",
+            projectId: "demo",
+            action: "run_command",
+            status: "succeeded",
+            createdAt: new Date().toISOString(),
+            summary: "pytest -q",
+            log: "12 passed",
+          },
+        ],
+        nextCursor: null,
+      }),
+      stopCall: async (id) => {
+        stoppedIds.push(id);
+        return { id, stopped: true, status: "interrupted" };
+      },
+      decideApproval: async () => {
+        decidedCount += 1;
+        return {};
+      },
+      saveProjectPolicy: async () => {
+        savedCount += 1;
+        return {};
+      },
+      addWorkspace: async () => ({}),
+      removeWorkspace: async () => ({}),
+      revealPath: async () => {
+        revealedCount += 1;
+        return {};
+      },
+      enqueueNote: async () => ({}),
+    },
+  });
+
+  try {
+    await new Promise((r) => setTimeout(r, 35));
+    const topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
+    const bottomShadow = doc.querySelector('[data-gemini-bridge-host="bottom"]')._shadow;
+
+    // 1) 灵动岛状态与远程标签 + 停止远程命令可用
+    assert.ok(bottomShadow.querySelector(".gb-remote-badge"), "远程监控模式应展示远程标签");
+    assert.equal(bottomShadow.querySelector('[data-action="open-notes"]'), null, "远程监控模式不应显示中途插话入口");
+    const stopBtn = bottomShadow.querySelector(".gb-stop-pill");
+    assert.ok(stopBtn && !stopBtn.disabled, "运行中的远程命令应渲染可点击的停止按钮");
+    stopBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(stoppedIds, ["0123456789abcdef0123456789abcdef"], "点击停止按钮应调用 transport.stopCall");
+
+    // 2) 审批按钮全部置灰禁用
+    const aprActions = topShadow.querySelector(".gb-apr-actions");
+    assert.ok(aprActions, "远程模式下待审卡仍应可见以便查看详情");
+    const aprButtons = aprActions.querySelectorAll("button");
+    assert.ok(aprButtons.length >= 2, "审批卡应保留按钮但置灰");
+    for (const b of aprButtons) {
+      assert.equal(b.disabled, true, "远程监控模式下审批按钮必须置灰禁用");
+      assert.ok(b.className.includes("gb-remote-disabled"), "审批按钮应带 gb-remote-disabled 样式");
+      b.click();
+    }
+    assert.equal(decidedCount, 0, "点击置灰审批按钮不得触发 decideApproval");
+
+    // 3) 设置抽屉：权限模式卡置灰、工作区增删置灰
+    ov.openDrawer("settings");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(topShadow.querySelector(".gb-remote-notice"), "设置抽屉应展示远程只读提示");
+    for (const card of topShadow.querySelectorAll(".gb-mode-card")) {
+      assert.equal(card.disabled, true, "远程模式下权限模式卡必须禁用");
+      assert.ok(card.className.includes("gb-remote-disabled"), "权限模式卡应带置灰样式");
+      card.click();
+    }
+    const projTrigger = topShadow.querySelector(".gb-proj-trigger");
+    assert.ok(projTrigger, "远程模式下仍应可展开工作区菜单查看状态");
+    projTrigger.click();
+    const delWsBtn = topShadow.querySelector('[data-action="request-workspace-remove"]');
+    const addWsBtn = topShadow.querySelector('[data-action="open-workspace-add"]');
+    assert.ok(delWsBtn && delWsBtn.disabled, "远程模式下删除工作区按钮应置灰禁用");
+    assert.ok(addWsBtn && addWsBtn.disabled, "远程模式下添加工作区按钮应置灰禁用");
+    assert.equal(savedCount, 0, "点击置灰权限卡不得触发 saveProjectPolicy");
+
+    // 4) 回复中路径旁打开本地路径按钮置灰禁用
+    const revealBtn = para.querySelector('[data-gb-path-reveal="1"]');
+    assert.ok(revealBtn, "远程模式下应保留路径旁图标按钮以便用户明确感知不可用");
+    assert.equal(revealBtn.disabled, true, "远程模式下打开本地路径按钮必须禁用");
+    assert.equal(revealBtn.getAttribute("data-remote-disabled"), "1");
+    revealBtn.click();
+    assert.equal(revealedCount, 0, "点击置灰路径按钮不得触发 revealPath");
+  } finally {
+    ov.destroy();
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + remote_monitor_mode)");

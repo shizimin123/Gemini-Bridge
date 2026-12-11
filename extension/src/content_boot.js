@@ -44,6 +44,7 @@
   const SKIP_KEY = "gemini_bridge_skip_web_consent_v2";
   const CONNECTOR_NAME_KEY = "gemini_bridge_connector_name";
   const DISMISSED_UPDATE_KEY = "gemini_bridge_dismissed_update_v1";
+  const REMOTE_CONFIG_KEY = "gemini_bridge_remote_config_v1";
 
   function storageGetRaw(key, fallback) {
     const area = ext?.storage?.local;
@@ -153,6 +154,15 @@
     getConnectorName: () => storageGetRaw(CONNECTOR_NAME_KEY, "").then((v) => String(v ?? "").trim()),
     setConnectorName: (value) => storageSetRaw(CONNECTOR_NAME_KEY, String(value ?? "").trim()),
     onConnectorNameChange: (listener) => storageOnChangeRaw(CONNECTOR_NAME_KEY, (v) => listener(String(v ?? "").trim())),
+    getRemoteStatus: () => sendOp("remote.status"),
+    onRemoteConfigChange: (listener) =>
+      storageOnChangeRaw(REMOTE_CONFIG_KEY, (val) => {
+        const obj = val && typeof val === "object" ? val : {};
+        listener({
+          transportMode: obj.transportMode === "remote" ? "remote" : "local",
+          remoteOrigin: String(obj.remoteOrigin ?? ""),
+        });
+      }),
   };
 
   try {

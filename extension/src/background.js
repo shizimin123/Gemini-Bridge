@@ -5,6 +5,7 @@ import {
   addWorkspace,
   cancelNote,
   chatTicket,
+  getRemoteConfig,
   pickWorkspaceDirectory,
   removeWorkspace,
   resolveFileCard,
@@ -246,6 +247,14 @@ async function handleOperation(message, sender) {
       return setSessionMode(message.cid, message.path, message.mode);
     case "prefs.setLanguage":
       return setLanguage(message.lang);
+    case "remote.status": {
+      const cfg = await getRemoteConfig();
+      return {
+        transportMode: cfg.transportMode,
+        remoteOrigin: cfg.remoteOrigin,
+        configured: Boolean(cfg.remoteOrigin && cfg.remoteToken),
+      };
+    }
     case "update.check":
       return checkRepoUpdate({ force: Boolean(message.force) });
     case "sidebar.open":

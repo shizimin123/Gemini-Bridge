@@ -12,6 +12,7 @@
   },
   "permissions": ["nativeMessaging", "sidePanel", "storage"],
   "host_permissions": ["https://gemini.google.com/*"],
+  "optional_host_permissions": ["https://*/*"],
   "background": {
     "service_worker": "background.js",
     "type": "module"

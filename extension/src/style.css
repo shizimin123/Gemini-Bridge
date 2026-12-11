@@ -2359,3 +2359,90 @@ button:disabled {
   padding: 2px 8px;
   font-size: 11.5px;
 }
+
+.remote-bar {
+  margin: 8px 12px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.remote-bar[hidden] {
+  display: none;
+}
+
+.remote-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.remote-bar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.remote-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.remote-form[hidden] {
+  display: none;
+}
+
+.remote-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.remote-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.remote-token-row,
+.remote-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-token-row .desktop-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.remote-actions {
+  justify-content: flex-end;
+}
+
+.remote-status {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+
+.remote-status[data-tone="ok"] {
+  color: var(--ok);
+}
+
+.remote-status[data-tone="error"] {
+  color: var(--danger);
+}
+
+.remote-disabled,
+button.remote-disabled:disabled {
+  opacity: 0.45 !important;
+  cursor: not-allowed !important;
+  filter: grayscale(0.45);
+}

@@ -13,7 +13,9 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import PlainTextResponse
 
+from . import __version__
 from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
+from .monitor import add_monitor_routes
 from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
 from .command_runtime import register_commands
@@ -107,7 +109,7 @@ class _SecretUrlAuthMiddleware(BaseHTTPMiddleware):
 
 def build_app(
     state, port, origin, *, power=False, plugins=None, nonce, auth_mode="oauth", secret_token=None,
-    approval_wait=None,
+    approval_wait=None, monitor=False,
 ):
     if auth_mode not in ("oauth", "secret-url"):
         raise ValueError(f"Unsupported auth_mode: {auth_mode!r}")
@@ -193,6 +195,9 @@ def build_app(
         make_download_handler(auth.consume_download_ticket, authorize=permissions.verify_ticket)
     )
 
+    if monitor:
+        add_monitor_routes(mcp, state, permissions.store, origin, port, __version__)
+
     @mcp.custom_route("/healthz", methods=["GET"])
     async def health(request):
         # The native host reads this nonce from state readable by the local owner only.
@@ -244,12 +249,13 @@ def build_app(
 
 def server(
     state, port, origin, *, power=False, plugins=None, nonce, auth_mode="oauth", secret_token=None,
-    approval_wait=None,
+    approval_wait=None, monitor=False,
 ):
     reap_dead_dirs(state / ".runs")
     app = build_app(
         state, port, origin, power=power, plugins=plugins, nonce=nonce,
         auth_mode=auth_mode, secret_token=secret_token, approval_wait=approval_wait,
+        monitor=monitor,
     )
     return uvicorn.Server(uvicorn.Config(
         app, host="127.0.0.1", port=port, access_log=False,

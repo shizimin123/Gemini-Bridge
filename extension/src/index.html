@@ -48,6 +48,34 @@
       <select id="scenario-select" class="preview-select"></select>
     </section>
 
+    <section id="remote-bar" class="remote-bar" hidden aria-label="连接模式" data-i18n-aria-label="remote.sectionTitle">
+      <div class="remote-bar-head">
+        <span class="remote-bar-title" data-i18n="remote.sectionTitle">连接模式</span>
+        <div class="desktop-seg" role="radiogroup" aria-label="连接模式" data-i18n-aria-label="remote.sectionTitle">
+          <button id="remote-mode-local" class="desktop-seg-btn" type="button" role="radio" aria-checked="true" data-i18n="remote.modeLocal">本机服务</button>
+          <button id="remote-mode-remote" class="desktop-seg-btn" type="button" role="radio" aria-checked="false" data-i18n="remote.modeRemote">远程监控</button>
+        </div>
+      </div>
+      <form id="remote-config-form" class="remote-form" hidden autocomplete="off">
+        <label class="remote-field">
+          <span class="remote-label" data-i18n="remote.originLabel">服务器地址</span>
+          <input id="remote-origin-input" class="desktop-input" type="url" placeholder="https://your-domain.example" data-i18n-placeholder="remote.originPlaceholder">
+        </label>
+        <label class="remote-field">
+          <span class="remote-label" data-i18n="remote.tokenLabel">监控 Token</span>
+          <div class="remote-token-row">
+            <input id="remote-token-input" class="desktop-input" type="password" placeholder="粘贴 gemini-bridge monitor-token 输出的密钥" data-i18n-placeholder="remote.tokenPlaceholder">
+            <button id="remote-token-toggle" class="desktop-btn" type="button" data-i18n="remote.tokenShow">显示</button>
+          </div>
+        </label>
+        <div class="remote-actions">
+          <button id="remote-test-btn" class="desktop-btn" type="button" data-i18n="remote.testBtn">测试连接</button>
+          <button id="remote-save-btn" class="desktop-btn primary" type="submit" data-i18n="remote.saveBtn">保存并应用</button>
+        </div>
+        <div id="remote-status-msg" class="remote-status" hidden></div>
+      </form>
+    </section>
+
     <section id="desktop-bar" class="desktop-bar" hidden aria-label="桌面客户端快捷操作" data-i18n-aria-label="desktop.aria" data-collapsed="false">
       <div class="desktop-collapse-head">
         <button id="desktop-bar-toggle" class="desktop-collapse-trigger" type="button" aria-expanded="true" aria-controls="desktop-bar-body" title="收起连接与配对操作栏" data-i18n-title="desktop.collapseTitle">

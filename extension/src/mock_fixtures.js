@@ -2,6 +2,7 @@
 
 export const SCENARIOS = [
   { id: "pending", label: "待审批（通用核心 · 无插件）" },
+  { id: "remote_monitor", label: "远程监控模式（只读 + 停止命令）" },
   { id: "single_workspace", label: "单工作区（可添加第二个）" },
   { id: "with_godot_plugin", label: "待审批（已装 Godot 插件）" },
   { id: "host_missing", label: "首次未安装（新手引导）" },
@@ -228,6 +229,54 @@ function buildScenarioState(scenarioId) {
       log: "eslint src/: 0 errors, 0 warnings",
     },
   ];
+
+  if (scenarioId === "remote_monitor") {
+    return {
+      failTransport: false,
+      conflictNextSave: false,
+      dashboard: {
+        service: { state: "ready", version: "0.2.2", port: 47645, origin: "https://gb.example.test" },
+        registry: "ready",
+        capabilities: {
+          command: true,
+          stopCall: true,
+          policyEdit: false,
+          approvalDecide: false,
+          workspaceAdd: false,
+          workspaceRemove: false,
+          workspacePick: false,
+          pathReveal: false,
+          fileCards: false,
+          ownerNotes: false,
+          sessionTickets: false,
+          sessionModes: false,
+          uiLanguage: true,
+        },
+        projects: baseProjects,
+        plugins: [],
+        enforcement: "active",
+        connections: [baseConnections[0]],
+        policies: basePolicies,
+        pendingCount: pendingApprovals.length,
+        activeCalls: [
+          {
+            id: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            action: "run_command",
+            projectId: "acme-web",
+            startedAt: isoOffset(-15 * 1000),
+            summary: "npm run build",
+            stoppable: true,
+          },
+        ],
+        lastToolCall: null,
+        ownerNotes: [],
+        chatSessions: [],
+        mode: "remote-monitor",
+      },
+      approvals: pendingApprovals,
+      activities: baseActivities,
+    };
+  }
 
   if (scenarioId === "host_missing") {
     return {
@@ -824,6 +873,16 @@ export class MockWorkbenchBackend {
       defaultProjectId: dash.projects.find((p) => p.isDefault)?.id ?? dash.projects[0]?.id ?? null,
       projectsCount: dash.projects.length,
     };
+  }
+
+  async stopCall(callId) {
+    await new Promise((r) => setTimeout(r, 80));
+    this._checkTransport();
+    const dash = this.state.dashboard;
+    if (dash && Array.isArray(dash.activeCalls)) {
+      dash.activeCalls = dash.activeCalls.filter((c) => c.id !== callId);
+    }
+    return { id: callId, stopped: true, status: "interrupted" };
   }
 
   async revealPath(rawPath, projectId = null) {

@@ -2,6 +2,7 @@
 
 import {
   IS_DESKTOP,
+  IS_EXTENSION,
   IS_LIVE,
   approveLink,
   cancelNote,
@@ -12,8 +13,11 @@ import {
   getDesktopInfo,
   getPreviewScenario,
   getPreviewScenarios,
+  getRemoteConfig,
   listActivity,
   listApprovals,
+  normalizeRemoteOrigin,
+  onRemoteConfigChange,
   openSkillFolder,
   pickFolderAndAdd,
   removeWorkspace,
@@ -23,9 +27,11 @@ import {
   setAlwaysOnTop,
   setLanguage,
   setPreviewScenario,
+  setRemoteConfig,
   startDesktopService,
   stopCall,
   stopDesktopService,
+  testRemoteConnection,
 } from "./client.js";
 import {
   applyDomI18n,
@@ -338,11 +344,16 @@ function updateHeaderAndBanners() {
   }
 
   const ready = state.dashboard.service?.state === "ready";
+  const isRemote = state.dashboard.mode === "remote-monitor";
   pill.dataset.state = ready ? "ready" : "offline";
-  label.textContent = ready ? t("panel.online") : t("panel.offline");
+  label.textContent = ready ? (isRemote ? t("remote.onlineLabel") : t("panel.online")) : t("panel.offline");
 
   if (!ready) {
     banner.hidden = true;
+  } else if (isRemote) {
+    banner.dataset.tone = "info";
+    banner.textContent = t("remote.readonlyBanner");
+    banner.hidden = false;
   } else if (state.dashboard.enforcement === "not_installed") {
     banner.dataset.tone = "warn";
     banner.textContent = t("panel.readonlyBanner");
@@ -1509,8 +1520,189 @@ function setupControls() {
   });
 }
 
+async function requestOptionalOriginPermission(origin) {
+  const perms = (globalThis.browser ?? globalThis.chrome)?.permissions;
+  if (!perms?.request) return true;
+  const pattern = `${origin}/*`;
+  try {
+    if (globalThis.browser?.permissions?.request) {
+      return Boolean(await perms.request({ origins: [pattern] }));
+    }
+    return await new Promise((resolve) => {
+      try {
+        perms.request({ origins: [pattern] }, (granted) => {
+          if (globalThis.chrome?.runtime?.lastError) return resolve(false);
+          resolve(Boolean(granted));
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+async function setupRemoteBar() {
+  const bar = $("remote-bar");
+  if (!bar) return;
+  if (!IS_EXTENSION) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+
+  const localBtn = $("remote-mode-local");
+  const remoteBtn = $("remote-mode-remote");
+  const form = $("remote-config-form");
+  const originInput = $("remote-origin-input");
+  const tokenInput = $("remote-token-input");
+  const tokenToggle = $("remote-token-toggle");
+  const testBtn = $("remote-test-btn");
+  const saveBtn = $("remote-save-btn");
+  const statusEl = $("remote-status-msg");
+
+  let selectedMode = "local";
+  let tokenVisible = false;
+
+  const setStatus = (msg, tone = "info") => {
+    if (!statusEl) return;
+    if (!msg) {
+      statusEl.hidden = true;
+      statusEl.textContent = "";
+      return;
+    }
+    statusEl.hidden = false;
+    statusEl.dataset.tone = tone;
+    statusEl.textContent = msg;
+  };
+
+  const applyModeUi = (mode) => {
+    selectedMode = mode === "remote" ? "remote" : "local";
+    localBtn?.setAttribute("aria-checked", String(selectedMode === "local"));
+    remoteBtn?.setAttribute("aria-checked", String(selectedMode === "remote"));
+    if (form) form.hidden = selectedMode !== "remote";
+  };
+
+  const loadConfig = async () => {
+    const cfg = await getRemoteConfig();
+    applyModeUi(cfg.transportMode);
+    if (originInput) originInput.value = cfg.remoteOrigin || "";
+    if (tokenInput) tokenInput.value = cfg.remoteToken || "";
+  };
+
+  await loadConfig();
+
+  localBtn?.addEventListener("click", async () => {
+    applyModeUi("local");
+    setStatus("");
+    try {
+      await setRemoteConfig({ transportMode: "local" });
+      showToast(t("remote.saved"));
+      await refreshAll(true);
+    } catch (err) {
+      showToast(err?.message || "保存失败", "error");
+    }
+  });
+
+  remoteBtn?.addEventListener("click", () => {
+    applyModeUi("remote");
+    setStatus("");
+  });
+
+  tokenToggle?.addEventListener("click", () => {
+    tokenVisible = !tokenVisible;
+    if (tokenInput) tokenInput.type = tokenVisible ? "text" : "password";
+    tokenToggle.textContent = tokenVisible ? t("remote.tokenHide") : t("remote.tokenShow");
+  });
+
+  testBtn?.addEventListener("click", async () => {
+    setStatus("");
+    let origin = "";
+    try {
+      origin = normalizeRemoteOrigin(originInput?.value ?? "");
+      if (!origin) throw new Error("请输入远程服务器 HTTPS 地址。");
+    } catch (err) {
+      setStatus(err.message, "error");
+      return;
+    }
+    const granted = await requestOptionalOriginPermission(origin);
+    if (!granted) {
+      setStatus(t("remote.permDenied"), "error");
+      return;
+    }
+    testBtn.disabled = true;
+    testBtn.textContent = t("remote.testing");
+    try {
+      const res = await testRemoteConnection({
+        remoteOrigin: origin,
+        remoteToken: tokenInput?.value ?? "",
+      });
+      if (originInput) originInput.value = res.origin;
+      setStatus(t("remote.testOk", { ms: res.latencyMs, count: res.projectsCount }), "ok");
+    } catch (err) {
+      setStatus(err?.message || "连接失败", "error");
+    } finally {
+      testBtn.disabled = false;
+      testBtn.textContent = t("remote.testBtn");
+    }
+  });
+
+  form?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    setStatus("");
+    let origin = "";
+    try {
+      origin = normalizeRemoteOrigin(originInput?.value ?? "");
+      if (!origin) throw new Error("请输入远程服务器 HTTPS 地址。");
+    } catch (err) {
+      setStatus(err.message, "error");
+      return;
+    }
+    const token = String(tokenInput?.value ?? "").trim();
+    if (!token) {
+      setStatus("请输入远程监控 Token。", "error");
+      return;
+    }
+    const granted = await requestOptionalOriginPermission(origin);
+    if (!granted) {
+      setStatus(t("remote.permDenied"), "error");
+      return;
+    }
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = t("remote.saving");
+    }
+    try {
+      await setRemoteConfig({
+        transportMode: "remote",
+        remoteOrigin: origin,
+        remoteToken: token,
+      });
+      if (originInput) originInput.value = origin;
+      showToast(t("remote.saved"));
+      setStatus("");
+      await refreshAll(true);
+    } catch (err) {
+      setStatus(err?.message || "保存失败", "error");
+    } finally {
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = t("remote.saveBtn");
+      }
+    }
+  });
+
+  onRemoteConfigChange((cfg) => {
+    applyModeUi(cfg.transportMode);
+    if (originInput && document.activeElement !== originInput) originInput.value = cfg.remoteOrigin || "";
+    if (tokenInput && document.activeElement !== tokenInput) tokenInput.value = cfg.remoteToken || "";
+    refreshAll(true, true);
+  });
+}
+
 setupControls();
-setupPreviewBar().then(() => {
+Promise.all([setupPreviewBar(), setupRemoteBar()]).then(() => {
   startCountdownTicker();
   startLiveSync();
   refreshAll(true);

@@ -193,3 +193,29 @@ export async function rotateSecretUrl() {
   if (!IS_DESKTOP) return { ok: false, error: "仅独立桌面伴侣支持此操作" };
   return realApi.rotateSecretUrl();
 }
+
+export async function getRemoteConfig() {
+  if (!IS_EXTENSION) return { transportMode: "local", remoteOrigin: "", remoteToken: "" };
+  return realApi.getRemoteConfig();
+}
+
+export async function setRemoteConfig(next) {
+  if (!IS_EXTENSION) return { transportMode: "local", remoteOrigin: "", remoteToken: "" };
+  return realApi.setRemoteConfig(next);
+}
+
+export function onRemoteConfigChange(listener) {
+  if (!IS_EXTENSION) return () => {};
+  return realApi.onRemoteConfigChange(listener);
+}
+
+export function normalizeRemoteOrigin(raw) {
+  return realApi.normalizeRemoteOrigin(raw);
+}
+
+export async function testRemoteConnection(params) {
+  if (!IS_EXTENSION) {
+    throw Object.assign(new Error("仅浏览器扩展支持测试远程监控连接。"), { code: "unavailable" });
+  }
+  return realApi.testRemoteConnection(params);
+}

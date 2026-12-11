@@ -16,6 +16,7 @@ const transport = {
   listApprovals: () => mock.listApprovals(),
   decideApproval: (id, decision) => mock.decideApproval(id, decision),
   listActivity: (cursor = null) => mock.listActivity(cursor),
+  stopCall: (id) => mock.stopCall(id),
   pickWorkspaceDirectory: (initialPath = "") => mock.pickWorkspaceDirectory(initialPath),
   addWorkspace: (path, name = "", makeDefault = false) => mock.addWorkspace(path, name, makeDefault),
   revealPath: (path, projectId = null) => mock.revealPath(path, projectId),

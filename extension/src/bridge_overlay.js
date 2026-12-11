@@ -1344,6 +1344,35 @@ button:disabled { cursor: not-allowed; opacity: 0.42; }
   border-color: var(--auto-border);
   color: var(--auto-ink);
 }
+.gb-remote-notice {
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border-strong);
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--ink-sec);
+}
+.gb-remote-disabled,
+button.gb-remote-disabled:disabled {
+  opacity: 0.45 !important;
+  cursor: not-allowed !important;
+  filter: grayscale(0.45);
+}
+.gb-remote-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--cobalt-ink, #3367e8);
+  background: var(--cobalt-soft, rgba(51, 103, 232, 0.14));
+  border: 1px solid rgba(51, 103, 232, 0.24);
+  line-height: 1.45;
+  white-space: nowrap;
+}
 
 /* 摘要区单行开关：自动跳过网页权限确认 */
 .gb-switch-row {
@@ -5148,6 +5177,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     theme,
     dashboard: null,
     transportError: null,
+    transportCode: null,
     approvals: [],
     activities: [],
     activityNextCursor: null,
@@ -5341,6 +5371,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
   }
 
+  let unsubRemoteStorage = null;
+  if (typeof transport.onRemoteConfigChange === "function") {
+    unsubRemoteStorage = transport.onRemoteConfigChange(() => {
+      if (destroyed) return;
+      refreshAll(true, false);
+    });
+  }
+
   // 注入轻量接管隐藏样式：被正上方流光卡片接管的原卡直接不占位置，点击瞬间离屏实体盒确保事件生效；
   // 一键激活工具期间临时静默隐藏原生 @ 菜单（保留几何与点击性，肉眼零闪烁）；
   // 回复内本机路径旁轻量「打开位置」小图标按钮样式（深浅色通用，不干扰正文选中复制）
@@ -5360,6 +5398,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       '.gb-path-reveal-btn[data-state="busy"]{opacity:.48;cursor:wait;}' +
       '.gb-path-reveal-btn[data-state="ok"]{opacity:1;color:#1ea362;border-color:rgba(30,163,98,.48);background:rgba(30,163,98,.14);}' +
       '.gb-path-reveal-btn[data-state="error"]{opacity:1;color:#d93829;border-color:rgba(217,56,41,.48);background:rgba(217,56,41,.14);}' +
+      '.gb-path-reveal-btn:disabled,.gb-path-reveal-btn[data-remote-disabled="1"]{opacity:.36;cursor:not-allowed;filter:grayscale(.6);}' +
+      '.gb-path-reveal-btn:disabled:hover,.gb-path-reveal-btn[data-remote-disabled="1"]:hover{opacity:.36;color:inherit;border-color:color-mix(in srgb,currentColor 18%,transparent);background:color-mix(in srgb,currentColor 7%,transparent);}' +
       '.gb-path-reveal-toast{position:fixed;z-index:2147483645;max-width:340px;padding:6px 10px;border-radius:8px;font-size:12px;line-height:1.4;font-family:system-ui,-apple-system,sans-serif;color:#fff;background:rgba(20,24,33,.92);border:1px solid rgba(255,255,255,.14);box-shadow:0 8px 24px rgba(0,0,0,.28);pointer-events:none;}' +
       '.gb-path-reveal-toast[data-tone="error"]{background:rgba(166,34,26,.95);border-color:rgba(255,180,170,.3);}' +
       '.gb-file-cards{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:8px 0 2px;padding:0;font-family:"Google Sans","Inter","Noto Sans CJK SC",system-ui,-apple-system,sans-serif;}' +
@@ -6198,15 +6238,22 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }
 
+  function isRemoteMonitor(dash = state.dashboard) {
+    return dash?.mode === "remote-monitor";
+  }
+
   function canAddWorkspace(dash = state.dashboard) {
+    if (isRemoteMonitor(dash)) return false;
     return Boolean(dash?.capabilities?.workspaceAdd) && typeof transport.addWorkspace === "function";
   }
 
   function canPickWorkspaceDirectory(dash = state.dashboard) {
+    if (isRemoteMonitor(dash)) return false;
     return Boolean(dash?.capabilities?.workspacePick) && typeof transport.pickWorkspaceDirectory === "function";
   }
 
   function canRemoveWorkspace(dash = state.dashboard) {
+    if (isRemoteMonitor(dash)) return false;
     return Boolean(dash?.capabilities?.workspaceRemove) && typeof transport.removeWorkspace === "function";
   }
 
@@ -7672,13 +7719,20 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       return card;
     }
 
+    const isRemote = isRemoteMonitor(state.dashboard);
+    const decideDisabled = busy || isRemote;
+    const disabledTip = isRemote ? tr("remote.approvalDisabledHint") : null;
+
     const allowOnceBtn = el("button", {
       type: "button",
-      class: "gb-btn-primary",
-      disabled: busy,
+      class: isRemote ? "gb-btn-primary gb-remote-disabled" : "gb-btn-primary",
+      disabled: decideDisabled,
+      title: disabledTip,
       text: busy ? tr("overlay.processing") : tr("overlay.allowOnce"),
     });
-    allowOnceBtn.addEventListener("click", () => submitDecision(item, "allow_once"));
+    allowOnceBtn.addEventListener("click", () => {
+      if (!decideDisabled) submitDecision(item, "allow_once");
+    });
 
     const rawAllowOpts = Array.isArray(item.allowOptions)
       ? item.allowOptions.filter((o) => o && typeof o.decision === "string" && typeof o.label === "string")
@@ -7688,25 +7742,27 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (rawAllowOpts.length >= 2) {
       const savedChoice = state.allowChoiceById.get(item.id);
       const selectedOpt = rawAllowOpts.find((o) => o.decision === savedChoice) || rawAllowOpts[0];
-      const menuOpen = state.allowMenuItemId === item.id;
+      const menuOpen = !isRemote && state.allowMenuItemId === item.id;
 
       const splitMain = el("button", {
         type: "button",
-        class: "gb-split-main",
-        disabled: busy,
-        title: selectedOpt.hint || selectedOpt.label,
+        class: isRemote ? "gb-split-main gb-remote-disabled" : "gb-split-main",
+        disabled: decideDisabled,
+        title: disabledTip || selectedOpt.hint || selectedOpt.label,
         "data-decision": selectedOpt.decision,
         text: selectedOpt.label,
       });
-      splitMain.addEventListener("click", () => submitDecision(item, selectedOpt.decision));
+      splitMain.addEventListener("click", () => {
+        if (!decideDisabled) submitDecision(item, selectedOpt.decision);
+      });
 
       const splitCaret = el(
         "button",
         {
           type: "button",
-          class: "gb-split-caret",
-          disabled: busy,
-          title: tr("overlay.allowScopeTitle"),
+          class: isRemote ? "gb-split-caret gb-remote-disabled" : "gb-split-caret",
+          disabled: decideDisabled,
+          title: disabledTip || tr("overlay.allowScopeTitle"),
           "aria-label": tr("overlay.allowScopeAria"),
           "aria-haspopup": "menu",
           "aria-expanded": String(menuOpen),
@@ -7715,6 +7771,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       );
       splitCaret.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        if (decideDisabled) return;
         state.allowMenuItemId = menuOpen ? null : item.id;
         renderTop();
       });
@@ -7759,21 +7816,26 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       const onlyOpt = rawAllowOpts[0];
       allowMultiControl = el("button", {
         type: "button",
-        class: "gb-btn-tonal",
-        disabled: busy,
-        title: onlyOpt.hint || onlyOpt.label,
+        class: isRemote ? "gb-btn-tonal gb-remote-disabled" : "gb-btn-tonal",
+        disabled: decideDisabled,
+        title: disabledTip || onlyOpt.hint || onlyOpt.label,
         text: onlyOpt.label,
       });
-      allowMultiControl.addEventListener("click", () => submitDecision(item, onlyOpt.decision));
+      allowMultiControl.addEventListener("click", () => {
+        if (!decideDisabled) submitDecision(item, onlyOpt.decision);
+      });
     }
 
     const denyBtn = el("button", {
       type: "button",
-      class: "gb-btn-danger",
-      disabled: busy,
+      class: isRemote ? "gb-btn-danger gb-remote-disabled" : "gb-btn-danger",
+      disabled: decideDisabled,
+      title: disabledTip,
       text: tr("overlay.deny"),
     });
-    denyBtn.addEventListener("click", () => submitDecision(item, "deny"));
+    denyBtn.addEventListener("click", () => {
+      if (!decideDisabled) submitDecision(item, "deny");
+    });
 
     inner.append(
       el("div", { class: "gb-apr-foot" }, [
@@ -8050,6 +8112,45 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const step1Cmd = formatInstallCommand({ isWindows: win, extId: isChromium ? extId : "" });
     const sampleProj = sampleProjectPath(win);
 
+    const isRemoteErr =
+      state.transportCode === "remote_not_configured" ||
+      state.transportCode === "remote_auth_failed" ||
+      state.transportCode === "remote_unreachable" ||
+      state.transportCode === "remote_error";
+    if (isRemoteErr) {
+      const wrap = el("div", { class: "gb-setup" }, [
+        el("p", { class: "gb-setup-intro", text: tr("remote.setupDesc") }),
+      ]);
+      const actions = [];
+      if (typeof transport.openSidebar === "function") {
+        const openBtn = el("button", {
+          type: "button",
+          class: "gb-btn-ghost",
+          text: tr("remote.openSidebarBtn"),
+        });
+        openBtn.addEventListener("click", () => transport.openSidebar());
+        actions.push(openBtn);
+      }
+      const retryBtn = el("button", {
+        type: "button",
+        class: "gb-btn-primary",
+        disabled: state.loading,
+        text: state.loading ? tr("overlay.checking") : tr("overlay.recheckConn"),
+      });
+      retryBtn.addEventListener("click", () => refreshAll(true, false));
+      actions.push(retryBtn);
+      wrap.append(
+        el("div", { class: "gb-setup-foot" }, [
+          el("span", {
+            style: "font-size:11.5px;color:var(--ink-muted);",
+            text: state.transportError || tr("remote.setupTitle"),
+          }),
+          el("div", { style: "display:inline-flex;gap:6px;" }, actions),
+        ])
+      );
+      return wrap;
+    }
+
     let steps;
     let introText;
     let statusHint;
@@ -8209,13 +8310,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       el("span", { text: drawerTitle }),
     ]);
 
+    const isRemote = isRemoteMonitor(dash);
     const allowWorkspaceAdd = canAddWorkspace(dash);
     const allowWorkspaceRemove = canRemoveWorkspace(dash);
     const hasInteractiveProjectMenu = Boolean(
       isSettings &&
         dash &&
         dash.service?.state === "ready" &&
-        (dash.projects.length > 1 || (dash.projects.length === 1 && (allowWorkspaceAdd || allowWorkspaceRemove)))
+        (dash.projects.length > 1 ||
+          (dash.projects.length === 1 && (allowWorkspaceAdd || allowWorkspaceRemove || isRemote)))
     );
 
     if (hasInteractiveProjectMenu) {
@@ -8311,42 +8414,47 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             renderAll();
           });
 
-          if (!allowWorkspaceRemove) {
+          if (!allowWorkspaceRemove && !isRemote) {
             menu.append(item);
           } else {
             const delBtn = el(
               "button",
               {
                 type: "button",
-                class: "gb-proj-del-btn",
+                class: isRemote ? "gb-proj-del-btn gb-remote-disabled" : "gb-proj-del-btn",
                 "data-action": "request-workspace-remove",
                 "data-project-id": p.id,
-                disabled: Boolean(state.removingProjectId),
-                title: tr("overlay.removeWsBtnTitle", { id: p.id }),
+                disabled: isRemote || Boolean(state.removingProjectId),
+                title: isRemote ? tr("remote.workspaceDisabledHint") : tr("overlay.removeWsBtnTitle", { id: p.id }),
                 "aria-label": tr("overlay.removeWsBtnAria", { id: p.id }),
               },
               [svgIcon("trash", 12)]
             );
             delBtn.addEventListener("click", (ev) => {
               ev.stopPropagation();
+              if (isRemote) return;
               state.removingProjectConfirmId = p.id;
               renderTop();
             });
             menu.append(el("div", { class: "gb-proj-row" }, [item, delBtn]));
           }
         }
-        if (allowWorkspaceAdd) {
+        if (allowWorkspaceAdd || isRemote) {
           menu.append(el("div", { class: "gb-proj-sep", role: "separator" }));
           const addItem = el(
             "button",
             {
               type: "button",
-              class: "gb-proj-item gb-proj-add",
+              class: isRemote ? "gb-proj-item gb-proj-add gb-remote-disabled" : "gb-proj-item gb-proj-add",
               "data-action": "open-workspace-add",
+              disabled: isRemote,
+              title: isRemote ? tr("remote.workspaceDisabledHint") : null,
             },
             [el("span", { text: tr("overlay.addWorkspaceBtn") })]
           );
-          addItem.addEventListener("click", () => openWorkspaceAddForm());
+          addItem.addEventListener("click", () => {
+            if (!isRemote) openWorkspaceAddForm();
+          });
           menu.append(addItem);
         }
         wrap.append(menu);
@@ -8418,23 +8526,27 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       } else if (state.workspaceAddForm) {
         body.append(renderWorkspaceAddBox());
       } else if (dash.projects.length === 0) {
-        if (allowWorkspaceAdd) {
+        if (allowWorkspaceAdd || isRemote) {
           const addBtn = el(
             "button",
             {
               type: "button",
-              class: "gb-btn-primary",
+              class: isRemote ? "gb-btn-primary gb-remote-disabled" : "gb-btn-primary",
               "data-action": "open-workspace-add",
+              disabled: isRemote,
+              title: isRemote ? tr("remote.workspaceDisabledHint") : null,
             },
             [el("span", { text: tr("overlay.addWorkspaceBtn") })]
           );
-          addBtn.addEventListener("click", () => openWorkspaceAddForm());
+          addBtn.addEventListener("click", () => {
+            if (!isRemote) openWorkspaceAddForm();
+          });
           body.append(
             el("div", { class: "gb-empty-box" }, [
               el("div", { class: "gb-empty-title", text: tr("overlay.noWsTitle") }),
               el("p", {
                 class: "gb-empty-sub",
-                text: tr("overlay.noWsDesc"),
+                text: isRemote ? tr("remote.workspaceDisabledHint") : tr("overlay.noWsDesc"),
               }),
               addBtn,
             ])
@@ -8452,9 +8564,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         const installedPlugins = Array.isArray(dash.plugins) ? dash.plugins : [];
         const draft = state.policyDraft;
         const saving = state.policySaveState === "saving";
+        const policyDisabled = saving || isRemote;
+        const policyDisabledTip = isRemote ? tr("remote.policyDisabledHint") : null;
         const effectivePolicy = state.policyBaseline || draft;
         const summary = describePolicySummary(effectivePolicy, project, installedPlugins);
         const simpleMode = summary.mode;
+
+        if (isRemote) {
+          body.append(el("div", { class: "gb-remote-notice", text: tr("remote.policyDisabledHint") }));
+        }
 
         if (dash?.capabilities?.sessionModes && typeof transport.setSessionMode === "function") {
           const curSess = currentChatSession(dash);
@@ -8504,10 +8622,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           "button",
           {
             type: "button",
-            class: "gb-mode-card",
+            class: isRemote ? "gb-mode-card gb-remote-disabled" : "gb-mode-card",
             role: "radio",
             "aria-checked": String(simpleMode === "approve"),
-            disabled: saving,
+            disabled: policyDisabled,
+            title: policyDisabledTip,
           },
           [
             el("span", { class: "gb-mode-head" }, [
@@ -8527,17 +8646,20 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             }),
           ]
         );
-        approveCard.addEventListener("click", () => applyApproveMode());
+        approveCard.addEventListener("click", () => {
+          if (!policyDisabled) applyApproveMode();
+        });
 
         const autoCard = el(
           "button",
           {
             type: "button",
-            class: "gb-mode-card",
+            class: isRemote ? "gb-mode-card gb-remote-disabled" : "gb-mode-card",
             role: "radio",
             "aria-checked": String(simpleMode === "auto"),
             "data-auto": "true",
-            disabled: saving,
+            disabled: policyDisabled,
+            title: policyDisabledTip,
           },
           [
             el("span", { class: "gb-mode-head" }, [
@@ -8558,7 +8680,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           ]
         );
         autoCard.addEventListener("click", () => {
-          if (simpleMode === "auto") return;
+          if (policyDisabled || simpleMode === "auto") return;
           state.riskConfirm = { kind: "auto_all", checked: false };
           renderTop();
         });
@@ -8692,7 +8814,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
                 el("div", { class: "gb-prow-name", text: name }),
                 sub ? el("div", { class: warn ? "gb-prow-sub warn" : "gb-prow-sub", text: sub }) : null,
               ]),
-              renderTri(value, saving, onPick),
+              renderTri(value, policyDisabled, onPick),
             ]);
 
           const hasCommandCap = supportsCommandPolicy(dash, draft);
@@ -8727,13 +8849,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
                   ...prefixes.map((prefix) => {
                     const delBtn = el("button", {
                       type: "button",
-                      class: "gb-prefix-del",
-                      disabled: saving,
-                      title: tr("overlay.revokePrefixTitle", { prefix }),
+                      class: isRemote ? "gb-prefix-del gb-remote-disabled" : "gb-prefix-del",
+                      disabled: policyDisabled,
+                      title: policyDisabledTip || tr("overlay.revokePrefixTitle", { prefix }),
                       "aria-label": tr("overlay.revokePrefixTitle", { prefix }),
                       text: "×",
                     });
-                    delBtn.addEventListener("click", () => removeCmdPrefix(prefix));
+                    delBtn.addEventListener("click", () => {
+                      if (!policyDisabled) removeCmdPrefix(prefix);
+                    });
                     return el("span", { class: "gb-prefix-chip" }, [el("span", { text: prefix }), delBtn]);
                   }),
                 ])
@@ -8783,11 +8907,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           }
           const saveBtn = el("button", {
             type: "button",
-            class: "gb-btn-primary",
-            disabled: notInstalled || saving || !state.policyDirty,
+            class: isRemote ? "gb-btn-primary gb-remote-disabled" : "gb-btn-primary",
+            disabled: isRemote || notInstalled || saving || !state.policyDirty,
+            title: policyDisabledTip,
             text: notInstalled ? tr("overlay.backendNotConnected") : saving ? tr("overlay.saving") : tr("overlay.saveFineSettings"),
           });
-          saveBtn.addEventListener("click", () => savePolicyObject(state.policyDraft));
+          saveBtn.addEventListener("click", () => {
+            if (!isRemote) savePolicyObject(state.policyDraft);
+          });
           footActions.append(saveBtn);
 
           adv.append(
@@ -9819,12 +9946,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       "data-s": dotState,
       "data-absorb": dotAbsorbing ? "true" : null,
     });
+    const isRemote = isRemoteMonitor(dash);
     const statusTextEl =
       svcState === "offline"
         ? el("span", { style: "color:var(--warn);font-weight:450;", text: tr("overlay.barOffline") })
         : svcState === "error"
           ? el("span", { style: "color:var(--danger);font-weight:450;", text: tr("overlay.barDisconnected") })
-          : null;
+          : svcState === "ready" && isRemote
+            ? el("span", { class: "gb-remote-badge", text: tr("remote.badge") })
+            : null;
 
     const midExtras = [];
     if (mcpSignal.active && mcpSignal.label) {
@@ -10008,7 +10138,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         right.append(fill);
       }
 
-      if (typeof transport.enqueueNote === "function") {
+      if (typeof transport.enqueueNote === "function" && !isRemote) {
         const curBarPath = location.pathname || "/";
         const queuedNotes = (Array.isArray(dash?.ownerNotes) ? dash.ownerNotes : []).filter((n) => {
           if (n.status !== "queued") return false;
@@ -10374,8 +10504,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function canRevealPath() {
     const dash = state.dashboard;
+    if (isRemoteMonitor(dash)) return false;
     if (dash?.capabilities?.fileCards === true) return false;
     return Boolean(dash?.capabilities?.pathReveal) && typeof transport.revealPath === "function";
+  }
+
+  function shouldRenderDisabledRevealPath() {
+    const dash = state.dashboard;
+    return isRemoteMonitor(dash) && dash?.service?.state === "ready" && (dash?.projects?.length ?? 0) > 0;
   }
 
   function clearPathRevealToast() {
@@ -10423,19 +10559,27 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     btn.replaceChildren(svgIcon(iconName, 12));
   }
 
-  function createPathRevealButton(targetPath) {
+  function createPathRevealButton(targetPath, { remoteDisabled = false } = {}) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "gb-path-reveal-btn";
     btn.setAttribute("data-gb-path-reveal", "1");
     btn.setAttribute("data-gb-path", targetPath);
     btn.setAttribute("data-state", "idle");
-    btn.setAttribute("title", tr("overlay.revealPathTitle", { path: targetPath }));
-    btn.setAttribute("aria-label", tr("overlay.revealPathTitle", { path: targetPath }));
+    const labelText = remoteDisabled
+      ? tr("remote.pathRevealDisabledHint", { path: targetPath })
+      : tr("overlay.revealPathTitle", { path: targetPath });
+    btn.setAttribute("title", labelText);
+    btn.setAttribute("aria-label", labelText);
+    if (remoteDisabled) {
+      btn.disabled = true;
+      btn.setAttribute("data-remote-disabled", "1");
+    }
     btn.append(svgIcon("folder", 12));
 
     let resetTimer = null;
     btn.addEventListener("click", async (event) => {
+      if (btn.disabled || btn.getAttribute("data-remote-disabled") === "1") return;
       // 防御网页恶意脚本伪造点击：真实扩展环境下仅响应用户真实点击
       if (transport.mode === "extension" && event && event.isTrusted !== true) {
         return;
@@ -10659,13 +10803,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   const revealScanCache = new WeakMap();
 
   function scanRevealablePaths() {
-    if (!canRevealPath()) {
+    const canReveal = canRevealPath();
+    const showDisabledRemote = !canReveal && shouldRenderDisabledRevealPath();
+    if (!canReveal && !showDisabledRemote) {
       clearRevealablePathButtons();
       return;
     }
     const projects = state.dashboard?.projects ?? [];
     const hasWorkspace = projects.length > 0;
-    const projectsKey = projects.map((p) => `${p?.id || ""}:${p?.path || ""}`).join("|");
+    const projectsKey = `${showDisabledRemote ? "remote:" : "local:"}${projects.map((p) => `${p?.id || ""}:${p?.path || ""}`).join("|")}`;
     const blockParentDirs = new Map();
     const codes = document.querySelectorAll("code");
     for (const codeEl of codes) {
@@ -10722,11 +10868,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         blockParentDirs.set(blockEl, nextDir);
       }
       if (hasBtn) {
+        const labelText = showDisabledRemote
+          ? tr("remote.pathRevealDisabledHint", { path: resolvedPath })
+          : tr("overlay.revealPathTitle", { path: resolvedPath });
         if (existingNext.getAttribute("data-gb-path") !== resolvedPath) {
           existingNext.setAttribute("data-gb-path", resolvedPath);
-          existingNext.setAttribute("title", tr("overlay.revealPathTitle", { path: resolvedPath }));
-          existingNext.setAttribute("aria-label", tr("overlay.revealPathTitle", { path: resolvedPath }));
         }
+        existingNext.disabled = showDisabledRemote;
+        if (showDisabledRemote) existingNext.setAttribute("data-remote-disabled", "1");
+        else existingNext.removeAttribute("data-remote-disabled");
+        existingNext.setAttribute("title", labelText);
+        existingNext.setAttribute("aria-label", labelText);
         revealScanCache.set(codeEl, {
           projectsKey,
           rawText,
@@ -10738,7 +10890,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         });
         continue;
       }
-      const btn = createPathRevealButton(resolvedPath);
+      const btn = createPathRevealButton(resolvedPath, { remoteDisabled: showDisabledRemote });
       codeEl.parentElement.insertBefore(btn, codeEl.nextSibling);
       revealScanCache.set(codeEl, {
         projectsKey,
@@ -10776,6 +10928,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       state.dashboard = dash;
       if (dash?.uiLanguage) syncLangFromDashboard(dash.uiLanguage);
       state.transportError = null;
+      state.transportCode = null;
 
       const hasDashSummary =
         Object.prototype.hasOwnProperty.call(dash ?? {}, "lastToolCall") ||
@@ -10857,6 +11010,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     } catch (error) {
       if (destroyed) return;
       state.transportError = error?.message || tr("overlay.errNotConnected");
+      state.transportCode = error?.code || "transport";
       state.dashboard = null;
       state.approvals = [];
       state.activities = [];
@@ -10868,6 +11022,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         path: location.pathname || "/",
         lang: getLang(),
         err: state.transportError,
+        errCode: state.transportCode,
+        mode: state.dashboard?.mode,
         st: state.dashboard?.service?.state,
         enf: state.dashboard?.enforcement,
         proj: state.selectedProjectId,
@@ -11177,6 +11333,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     unsubLangChange?.();
     unsubSkipStorage?.();
     unsubConnectorStorage?.();
+    unsubRemoteStorage?.();
     bottomRoot.removeEventListener("mouseenter", onIslandMouseEnter);
     bottomRoot.removeEventListener("mouseleave", onIslandMouseLeave);
     document.removeEventListener("keydown", onKeyDown);
