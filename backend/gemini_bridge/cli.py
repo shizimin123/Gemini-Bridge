@@ -1043,6 +1043,104 @@ def approve(directory, ticket):
     print("Approved. Return to the browser and select Continue.")
 
 
+def _owner_control(directory):
+    """Open the paired-connection auth and the shared control store for owner CLI commands."""
+    from .control_store import Store
+    from .owner_auth import OwnerAuth
+
+    runtime = read_json(directory / "runtime.json", {})
+    origin = runtime.get("origin") if isinstance(runtime, dict) else None
+    if not origin:
+        raise ValueError("Start the service first (serve/tunnel/app); runtime.json has no origin yet.")
+    auth = OwnerAuth(directory / "owner.sqlite3", origin, "registered project permissions")
+    return origin, auth, Store(directory / "control.sqlite3", note_instance=origin)
+
+
+def list_connections(directory):
+    _origin, auth, _store = _owner_control(directory)
+    links = auth.connections()
+    if not links:
+        print("No paired connections yet. Add the connector in Gemini, then run: gemini-bridge approve <code>")
+        return
+    print(f"{len(links)} paired connection(s):")
+    for cid in sorted(links):
+        print(f"  {cid}  {links[cid]}")
+
+
+def _pick_connections(auth, only):
+    links = auth.connections()
+    if not links:
+        raise ValueError("No paired connections yet. Complete the Gemini pairing first (approve).")
+    if only:
+        if only not in links:
+            raise ValueError(f"Unknown connection '{only}'. Run 'gemini-bridge connections'.")
+        return {only: links[only]}
+    return links
+
+
+def apply_policy(directory, args):
+    """Write one policy row per paired connection for the 'policy' and 'allow-all' commands."""
+    from .control_store import Problem
+
+    origin, auth, store = _owner_control(directory)
+    registry = config(directory)["projects"]
+    if args.project not in registry:
+        known = ", ".join(sorted(registry)) or "(none)"
+        raise ValueError(f"Unknown project '{args.project}'. Registered projects: {known}")
+    spec = registry[args.project]
+    links = _pick_connections(auth, getattr(args, "connection", None))
+    store.sync_links(origin, links)
+    try:
+        catalog = store.catalog(origin)
+        plugin_keys = {item["permissionKey"] for item in catalog.get("plugins", [])}
+        commands = bool(catalog.get("capabilities", {}).get("command", True))
+    except Problem:
+        plugin_keys, commands = set(), True
+    for cid, label in links.items():
+        with store.tx() as db:
+            revision, previous = store.policy(db, cid, args.project)
+        if args.command == "allow-all":
+            policy = {
+                "connectionId": cid,
+                "read": "allow",
+                "write": "allow",
+                "delete": "allow",
+                "push": "allow",
+                "power": "deny",
+                "command": "allow",
+                "commandAllowPrefixes": [],
+                "tasks": {task: "allow" for task in spec.get("tasks", {})},
+                "plugins": {},
+            }
+        else:
+            policy = {
+                "connectionId": cid,
+                "read": args.read or previous.get("read", "ask"),
+                "write": args.write or previous.get("write", "ask"),
+                "delete": args.delete or previous.get("delete", "ask"),
+                "push": args.push or previous.get("push", "ask"),
+                "power": args.power or previous.get("power", "deny"),
+                "tasks": {
+                    task: args.tasks_mode or previous.get("tasks", {}).get(task, "deny")
+                    for task in spec.get("tasks", {})
+                },
+                "plugins": previous.get("plugins", {}),
+            }
+            policy["command"] = args.command_mode or previous.get("command", "ask")
+            policy["commandAllowPrefixes"] = (
+                [part.strip() for part in (args.command_prefixes or "").split(",") if part.strip()]
+                if args.command_mode
+                else previous.get("commandAllowPrefixes", [])
+            )
+        try:
+            saved = store.save(args.project, policy, revision, registry, plugin_keys, commands=commands)
+        except Problem as exc:
+            raise ValueError(f"{cid}: {exc}") from exc
+        print(f"{cid}  {label}  revision {saved['revision']}")
+    if args.command == "allow-all":
+        print(f"Project '{args.project}' granted: read/write/delete/push/command/tasks = allow, power = deny.")
+
+
 def terminate(_signal, _frame):
     # Uvicorn re-delivers handled signals after ASGI shutdown. Unwind the
     # outer lock, runtime metadata and tunnel cleanup on SIGTERM too.
@@ -1066,6 +1164,21 @@ def main(argv=None):
     commands.add_parser("remove", help="Unregister a project").add_argument("name")
     commands.add_parser("projects", help="List registered projects")
     commands.add_parser("approve", help="Approve the OAuth link code shown in your browser").add_argument("code")
+    commands.add_parser("connections", help="List paired Gemini connections")
+    policy = commands.add_parser("policy", help="Set permission policy for a project")
+    policy.add_argument("project")
+    policy.add_argument("--connection", help="Apply to one connection id (default: every paired connection)")
+    for _key in ("read", "write", "delete", "push", "power"):
+        policy.add_argument(f"--{_key}", choices=("allow", "ask", "deny"), help=f"{_key} permission mode")
+    policy.add_argument("--command-mode", dest="command_mode", choices=("allow", "ask", "deny"),
+                        help="run_command permission mode")
+    policy.add_argument("--command-prefixes", help="comma-separated auto-allowed command prefixes (use with --command-mode)")
+    policy.add_argument("--tasks-mode", dest="tasks_mode", choices=("allow", "ask", "deny"),
+                        help="mode applied to every registered task")
+    allow = commands.add_parser("allow-all", help="Grant a project full allow (read/write/delete/push/command; power stays deny)")
+    allow.add_argument("project")
+    allow.add_argument("--connection", help="Apply to one connection id (default: every paired connection)")
+    allow.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt")
     install = commands.add_parser("install-host", help="Register the user-level browser native host")
     install.add_argument("--chrome-id", action="append", default=[], help="Chromium extension ID; repeat for multiple IDs")
     desktop = commands.add_parser("desktop", help="Launch the standalone desktop approval companion")
@@ -1157,6 +1270,21 @@ def main(argv=None):
             print(json.dumps(config(directory), indent=2, ensure_ascii=False))
         elif args.command == "approve":
             approve(directory, args.code)
+        elif args.command == "connections":
+            list_connections(directory)
+        elif args.command in ("policy", "allow-all"):
+            if args.command == "allow-all" and not args.yes:
+                try:
+                    answer = input(
+                        f"Allow EVERYTHING on project '{args.project}' for all paired connections?\n"
+                        "This disables per-action approvals; power tools stay denied.\n"
+                        "Type the project name to confirm: "
+                    )
+                except EOFError:
+                    answer = ""
+                if answer.strip() != args.project:
+                    parser.exit(1, "Aborted.\n")
+            apply_policy(directory, args)
         elif args.command == "install-host":
             from .install_host import install as register
 
