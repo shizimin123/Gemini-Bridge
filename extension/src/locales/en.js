@@ -840,4 +840,5 @@ export default Object.freeze({
   "remote.setupTitle": "Connect remote monitor server",
   "remote.setupDesc": "Remote monitor mode is active but not connected. Ensure the server runs with --enable-monitor, then verify the HTTPS URL and token in the extension side panel.",
   "remote.openSidebarBtn": "Open side panel settings",
+  "remote.barConfigRemote": "Configure remote",
 });

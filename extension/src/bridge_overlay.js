@@ -5178,6 +5178,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     dashboard: null,
     transportError: null,
     transportCode: null,
+    remoteTransportMode: "local",
     approvals: [],
     activities: [],
     activityNextCursor: null,
@@ -5267,14 +5268,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     toast: null,
   };
 
+  // 网页内灵动岛恒定使用简体中文，避免被浏览器英文环境或远端默认英文 locale 覆盖
+  setLangPref("zh-CN", { persistLocal: false, silent: true });
   let unsubLangChange = onLangChange(() => {
-    if (!destroyed) renderAll();
+    if (destroyed) return;
+    if (getLang() !== "zh-CN") {
+      setLangPref("zh-CN", { persistLocal: false, silent: true });
+    }
+    renderAll();
   });
-  if (transport.mode === "extension") {
-    loadCachedLangPref().then(() => {
-      if (!destroyed) renderAll();
-    });
-  }
   let unsubSkipStorage = null;
   if (typeof transport.getSkipWebConsent === "function") {
     Promise.resolve(transport.getSkipWebConsent())
@@ -5371,10 +5373,23 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
   }
 
+  if (typeof transport.getRemoteStatus === "function") {
+    Promise.resolve(transport.getRemoteStatus())
+      .then((res) => {
+        if (destroyed) return;
+        const nextMode = res?.transportMode === "remote" ? "remote" : "local";
+        if (nextMode !== state.remoteTransportMode) {
+          state.remoteTransportMode = nextMode;
+          renderAll();
+        }
+      })
+      .catch(() => {});
+  }
   let unsubRemoteStorage = null;
   if (typeof transport.onRemoteConfigChange === "function") {
-    unsubRemoteStorage = transport.onRemoteConfigChange(() => {
+    unsubRemoteStorage = transport.onRemoteConfigChange((cfg) => {
       if (destroyed) return;
+      state.remoteTransportMode = cfg?.transportMode === "remote" ? "remote" : "local";
       refreshAll(true, false);
     });
   }
@@ -6240,6 +6255,15 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   function isRemoteMonitor(dash = state.dashboard) {
     return dash?.mode === "remote-monitor";
+  }
+
+  function isRemoteErrorCode(code = state.transportCode) {
+    return (
+      code === "remote_not_configured" ||
+      code === "remote_auth_failed" ||
+      code === "remote_unreachable" ||
+      code === "remote_error"
+    );
   }
 
   function canAddWorkspace(dash = state.dashboard) {
@@ -8113,10 +8137,8 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const sampleProj = sampleProjectPath(win);
 
     const isRemoteErr =
-      state.transportCode === "remote_not_configured" ||
-      state.transportCode === "remote_auth_failed" ||
-      state.transportCode === "remote_unreachable" ||
-      state.transportCode === "remote_error";
+      isRemoteErrorCode() ||
+      (state.remoteTransportMode === "remote" && !svcReady);
     if (isRemoteErr) {
       const wrap = el("div", { class: "gb-setup" }, [
         el("p", { class: "gb-setup-intro", text: tr("remote.setupDesc") }),
@@ -8288,10 +8310,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const isSetup = state.drawerTab === "setup";
     const isSettings = state.drawerTab === "settings";
     const isNotes = state.drawerTab === "notes";
+    const isRemoteSetup =
+      !needsPair && (isRemoteErrorCode() || state.remoteTransportMode === "remote");
     const drawerTitle = isSetup
       ? needsPair
         ? tr("overlay.drawerSetupPair")
-        : tr("overlay.drawerSetupConnect")
+        : isRemoteSetup
+          ? tr("remote.setupTitle")
+          : tr("overlay.drawerSetupConnect")
       : isSettings
         ? tr("overlay.drawerSettings")
         : isNotes
@@ -8972,41 +8998,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
             }),
           ]);
           adv.append(connectorBox);
-
-          // 界面语言切换（与侧边栏、桌面托盘和后端共享偏好）
-          const langSel = el("select", {
-            class: "gb-select",
-            "aria-label": tr("lang.toggleAria"),
-            "data-field": "ui-language",
-          });
-          const curLangPref = getLangPref();
-          for (const opt of LANG_OPTIONS) {
-            const label = opt.labelKey ? tr(opt.labelKey) : opt.label;
-            const o = el("option", { value: opt.code, text: label });
-            if (opt.code === curLangPref) o.selected = true;
-            langSel.append(o);
-          }
-          langSel.value = curLangPref;
-          langSel.addEventListener("change", () => {
-            const next = langSel.value;
-            setLangPref(next);
-            if (typeof transport.setLanguage === "function") {
-              transport.setLanguage(next).catch(() => {});
-            }
-            const optObj = LANG_OPTIONS.find((x) => x.code === next);
-            const label = !optObj || optObj.labelKey ? tr(optObj?.labelKey || "lang.auto") : optObj.label;
-            showToast(tr("lang.saved", { current: label }), "ok");
-            renderAll();
-          });
-          const langBox = el("div", { class: "gb-box", "data-section": "ui-language" }, [
-            el("h4", { class: "gb-box-title", text: tr("overlay.langBoxTitle") }),
-            langSel,
-            el("div", {
-              style: "font-size:11.5px;color:var(--ink-muted);margin-top:6px;line-height:1.45;",
-              text: tr("overlay.langBoxHint"),
-            }),
-          ]);
-          adv.append(langBox);
 
           body.append(adv);
         }
@@ -10004,6 +9995,9 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       dash?.enforcement === "active" &&
       (dash?.connections?.length ?? 0) === 0;
 
+    const isRemoteOfflineOrErr =
+      !needsPair &&
+      (isRemoteErrorCode() || state.remoteTransportMode === "remote" || isRemoteMonitor(dash));
     if (svcState === "error" || svcState === "offline" || needsPair) {
       const guideBtn = el(
         "button",
@@ -10013,7 +10007,16 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           "data-tone": "cobalt",
           "data-active": String(state.drawerTab === "setup"),
         },
-        [svgIcon("terminal", 12), el("span", { text: needsPair ? tr("overlay.barPairGemini") : tr("overlay.barConnectLocal") })]
+        [
+          svgIcon("terminal", 12),
+          el("span", {
+            text: needsPair
+              ? tr("overlay.barPairGemini")
+              : isRemoteOfflineOrErr
+                ? tr("remote.barConfigRemote")
+                : tr("overlay.barConnectLocal"),
+          }),
+        ]
       );
       guideBtn.addEventListener("click", () => openOrToggleDrawer("setup"));
       midExtras.push(el("span", { class: "gb-bar-sep", "aria-hidden": "true" }), guideBtn);
@@ -10926,7 +10929,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     try {
       const dash = await transport.getDashboard();
       state.dashboard = dash;
-      if (dash?.uiLanguage && dash?.mode !== "remote-monitor") syncLangFromDashboard(dash.uiLanguage);
       state.transportError = null;
       state.transportCode = null;
 
@@ -11023,6 +11025,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         lang: getLang(),
         err: state.transportError,
         errCode: state.transportCode,
+        remoteMode: state.remoteTransportMode,
         mode: state.dashboard?.mode,
         st: state.dashboard?.service?.state,
         enf: state.dashboard?.enforcement,

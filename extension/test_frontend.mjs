@@ -3287,22 +3287,17 @@ function makeDoc(...cards) {
   assert.equal(enActBox.querySelector(".tag")?.textContent, "Approved", "英文模式活动列表应渲染 Approved");
   assert.equal(enActBox.querySelector(".activity-action")?.textContent, "Patch file", "英文模式活动动作名应渲染 Patch file");
 
-  // 15B. 灵动岛 overlay 英文模式与语言切换回调验证
+  // 15B. 灵动岛 overlay 恒定简体中文锁定验证（即使上游环境或后端返回 en 仍保持中文）
   {
     const doc = makeDoc();
     globalThis.document = doc;
     globalThis.location.pathname = "/app/i18n-test";
     const pill = new MockElement("div", { class: "text-input-field" });
     doc.body.append(pill);
-    let savedLang = null;
     const ov = mountGeminiBridgeOverlay({
       shadowMode: "open",
       transport: {
         mode: "demo",
-        setLanguage: async (lang) => {
-          savedLang = lang;
-          return { pref: lang, effective: lang === "auto" ? "en" : lang };
-        },
         getDashboard: async () => ({
           service: { state: "ready", version: "0.1.7", port: 47645 },
           enforcement: "active",
@@ -3325,34 +3320,16 @@ function makeDoc(...cards) {
       const bottomShadow = doc.querySelector('[data-gemini-bridge-host="bottom"]')._shadow;
       const topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
       const settingsBtn = bottomShadow.querySelector('[data-action="open-settings"]');
-      assert.ok(settingsBtn, "英文模式灵动岛应渲染设置按钮");
-      assert.ok(
-        !/[\u4e00-\u9fff]/.test(settingsBtn.getAttribute("title") || ""),
-        `英文模式设置按钮 title 不应包含中文，实际为：${settingsBtn.getAttribute("title")}`
-      );
+      assert.ok(settingsBtn, "灵动岛应渲染设置按钮");
+      assert.equal(i18n.getLang(), "zh-CN", "灵动岛挂载后应恒定锁定为 zh-CN");
       settingsBtn.click();
       await new Promise((r) => setTimeout(r, 25));
-      assert.ok(topShadow.textContent.includes("Permissions & Settings"), "英文模式抽屉标题应为 Permissions & Settings");
-      const moreBtn = [...topShadow.querySelectorAll("button")].find((b) => b.textContent.includes("More settings"));
-      assert.ok(moreBtn, "英文模式应包含 More settings 折叠按钮");
+      assert.ok(topShadow.textContent.includes("权限设置"), "灵动岛抽屉标题应恒定为简体中文「权限设置」");
+      const moreBtn = [...topShadow.querySelectorAll("button")].find((b) => b.textContent.includes("更多设置"));
+      assert.ok(moreBtn, "灵动岛应包含中文「更多设置」折叠按钮");
       moreBtn.click();
       await new Promise((r) => setTimeout(r, 25));
-      const langSel = topShadow.querySelector('[data-field="ui-language"]');
-      assert.ok(langSel, "更多设置中应包含界面语言选择器");
-      const langOpts = langSel.querySelectorAll("option");
-      assert.equal(langOpts.length, 3, "界面语言选择器应包含 3 个选项");
-      assert.equal(langOpts[0].getAttribute("value"), "auto");
-      assert.equal(langOpts[0].textContent, "Auto (System)");
-      assert.equal(langOpts[1].getAttribute("value"), "en");
-      assert.equal(langOpts[1].textContent, "English");
-      assert.equal(langOpts[2].getAttribute("value"), "zh-CN");
-      assert.equal(langOpts[2].textContent, "简体中文");
-      langSel.value = "zh-CN";
-      langSel.dispatchEvent({ type: "change" });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.equal(savedLang, "zh-CN", "在灵动岛切换语言时应调用 transport.setLanguage");
-      assert.equal(i18n.getLang(), "zh-CN");
-      assert.ok(topShadow.textContent.includes("权限设置"), "切回中文后灵动岛抽屉应即时重绘为中文");
+      assert.equal(topShadow.querySelector('[data-field="ui-language"]'), null, "锁定简体中文后不再渲染语言切换下拉框");
     } finally {
       ov.destroy();
     }
@@ -3982,6 +3959,53 @@ function makeDoc(...cards) {
     assert.equal(revealBtn.getAttribute("data-remote-disabled"), "1");
     revealBtn.click();
     assert.equal(revealedCount, 0, "点击置灰路径按钮不得触发 revealPath");
+  } finally {
+    ov.destroy();
+  }
+}
+
+// ---------- 测试 23：远程监控模式未连接时，灵动岛保持中文并显示「配置远程」按钮 ----------
+{
+  setUiLangPref("en", { persistLocal: false, silent: true });
+  const composer = new MockElement("div", { "data-gemini-bridge-composer": "1" });
+  composer._rect = { left: 320, top: 760, width: 720, height: 64, right: 1040, bottom: 824 };
+  const doc = makeDoc(composer);
+  let sidebarOpened = 0;
+
+  const ov = mountGeminiBridgeOverlay({
+    shadowMode: "open",
+    transport: {
+      mode: "extension",
+      browserKind: "chromium",
+      getRemoteStatus: async () => ({ transportMode: "remote", remoteOrigin: "", configured: false }),
+      getDashboard: async () => {
+        throw Object.assign(new Error("尚未配置远程监控地址或 Token，请点击扩展图标在侧边栏中填写。"), {
+          code: "remote_not_configured",
+        });
+      },
+      listApprovals: async () => ({ items: [] }),
+      listActivity: async () => ({ items: [], nextCursor: null }),
+      openSidebar: async () => {
+        sidebarOpened += 1;
+        return { opened: true };
+      },
+    },
+  });
+
+  try {
+    await new Promise((r) => setTimeout(r, 35));
+    const bottomShadow = doc.querySelector('[data-gemini-bridge-host="bottom"]')._shadow;
+    const topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
+    assert.ok(bottomShadow.textContent.includes("未连接"), "未连接状态应恒定显示中文「未连接」");
+    const guideBtn = [...bottomShadow.querySelectorAll("button")].find((b) => b.textContent.includes("配置远程"));
+    assert.ok(guideBtn, "远程监控模式未连接时应显示「配置远程」而非「连接本机」/Connect local");
+    guideBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(topShadow.textContent.includes("连接远程监控服务器"), "点「配置远程」应弹出远程配置引导抽屉");
+    const openSideBtn = [...topShadow.querySelectorAll("button")].find((b) => b.textContent.includes("打开侧边栏配置"));
+    assert.ok(openSideBtn, "远程引导抽屉应提供打开侧边栏配置按钮");
+    openSideBtn.click();
+    assert.equal(sidebarOpened, 1, "点击打开侧边栏配置应调用 transport.openSidebar");
   } finally {
     ov.destroy();
   }

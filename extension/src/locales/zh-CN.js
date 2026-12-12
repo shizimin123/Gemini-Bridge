@@ -840,4 +840,5 @@ export default Object.freeze({
   "remote.setupTitle": "连接远程监控服务器",
   "remote.setupDesc": "当前处于远程监控模式，但尚未连接成功。请确认服务器已启用 --enable-monitor，并在扩展侧边栏中核对 HTTPS 地址与监控 Token。",
   "remote.openSidebarBtn": "打开侧边栏配置",
+  "remote.barConfigRemote": "配置远程",
 });
