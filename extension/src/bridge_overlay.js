@@ -1,10 +1,8 @@
 // Gemini Bridge 页内嵌入式控制台（极简减法版 · Shadow DOM 隔离）
 // 1. 输入框下方：极简单行条（品牌与状态点 + 项目/模式 + 仅出现时才显示的待确认徽章 + 记录 / 设置）
 // 2. 输入框上方审批卡：标题与路径 + 默认收起的「查看改动」+「允许一次 / 后端提供的长期放行选项 / 拒绝」
-// 3. 设置卡片：每次打开默认只显示摘要（「审批 / 完全放开」+「自动跳过网页自带确认卡」开关 + 折叠的「更多设置」）；
-//    开启「完全放开」或「自动跳过网页自带确认卡」均弹出统一的勾选确认框，打钩后才可点确认。
+// 3. 设置卡片：每次打开默认只显示摘要（「审批 / 完全放开」+ 折叠的「更多设置」）；不劫持或代点网页原生权限确认卡。
 
-import { scanGeminiConsentCards } from "./consent_detector.js";
 import {
   LANG_OPTIONS,
   getLang,
@@ -66,17 +64,6 @@ const SESSION_MODE_BADGE_KEYS = {
   ask: "overlay.sessionBadge.ask",
   disabled: "overlay.sessionBadge.disabled",
 };
-
-const POLICY_LINKS = [
-  {
-    labelKey: "overlay.policyLinkApps",
-    href: "https://developers.google.com/connected-apps/connected-apps-policy",
-  },
-  {
-    labelKey: "overlay.policyLinkGuidelines",
-    href: "https://support.google.com/gemini/answer/18481641",
-  },
-];
 
 const ICON_PATHS = {
   shield: [
@@ -4949,10 +4936,6 @@ export async function activateGeminiConnector({
   }
 }
 
-export function pickAutoWebConsentButton(buttons) {
-  return buttons?.persistentEl || buttons?.unspecifiedEl || buttons?.onceEl || null;
-}
-
 function normalizeConsentSource(text) {
   return String(text ?? "")
     .trim()
@@ -5188,9 +5171,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     approvalIndex: 0,
     lastAnimatedApprovalId: null,
     cardMinimized: false,
-    webConsentIndex: 0,
-    webCardMinimized: false,
-    lastAnimatedWebFp: null,
     diffExpandedIds: new Set(),
     decidingIds: new Set(),
     stoppingCallIds: new Set(),
@@ -5211,7 +5191,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     sessionModeSaving: false,
     lastAnimatedDrawerTab: null,
 
-    // 风险勾选确认框状态：{ kind: "auto_all" | "skip_web", checked: boolean } | null
+    // 风险勾选确认框状态：{ kind: "auto_all", checked: boolean } | null
     riskConfirm: null,
 
     // 添加工作区表单状态：{ path: string, name: string, makeDefault: boolean, submitting: boolean, error: string } | null
@@ -5232,8 +5212,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
     expandedLogIds: new Set(),
 
-    // 是否自动跳过网页权限确认
-    skipWebConsent: false,
     // Gemini 网页 @ 菜单挂载的目标 MCP 连接名称（空字符串表示回退至 transport.defaultConnectorName）
     connectorName: "",
     connectorNameDraft: "",
@@ -5243,10 +5221,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     deactivatedChatPaths: new Set(), // 主动取消激活的会话路径（持久化至 localStorage，覆盖后端会话记录兜底）
     pendingHomeActivatedAt: 0, // 首页激活后等待首条消息跳转到具体会话时承接状态
     connectorPicker: null, // { candidates: string[], draft: string, error: string } | null
-    detectedConsentCards: [],
-    handledCardEls: new WeakSet(),
-    revealedCardEls: new WeakSet(), // 用户主动点「显示原卡」时临时解除隐藏
-    handledFingerprints: new Map(), // fingerprint -> timestamp（短冷却防框架重绘连点，不永久拉黑后续新卡片）
     // MCP 调用实时侦测状态（后端审批执行 + 单查询 activeCalls/lastToolCall + 网页工具调用 DOM）
     activitySeeded: false,
     seenActivityIds: new Set(),
@@ -5277,37 +5251,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
     renderAll();
   });
-  let unsubSkipStorage = null;
-  if (typeof transport.getSkipWebConsent === "function") {
-    Promise.resolve(transport.getSkipWebConsent())
-      .then((enabled) => {
-        if (destroyed) return;
-        const nextVal = Boolean(enabled);
-        if (nextVal !== state.skipWebConsent) {
-          state.skipWebConsent = nextVal;
-          if (nextVal) state.handledFingerprints.clear();
-          renderTop();
-          scanWebConsent();
-        }
-      })
-      .catch(() => {});
-  } else if (transport.mode !== "extension") {
-    try {
-      state.skipWebConsent = localStorage.getItem("gemini_bridge_skip_web_consent_v2") === "1";
-    } catch {}
-  }
-  if (typeof transport.onSkipWebConsentChange === "function") {
-    unsubSkipStorage = transport.onSkipWebConsentChange((nextVal) => {
-      if (destroyed) return;
-      const enabled = Boolean(nextVal);
-      if (enabled === state.skipWebConsent) return;
-      state.skipWebConsent = enabled;
-      if (enabled) state.handledFingerprints.clear();
-      renderTop();
-      renderBottom();
-      scanWebConsent();
-    });
-  }
 
   const defaultConnectorName = normalizeConnectorName(transport.defaultConnectorName || "Gemini Bridge") || "Gemini Bridge";
   state.connectorNameDraft = defaultConnectorName;
@@ -5331,7 +5274,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         localStorage.setItem("gemini_bridge_connector_name", cleaned);
       } catch {}
     }
-    if (effectiveConnectorName() !== previousName) scanWebConsent();
   }
 
   let unsubConnectorStorage = null;
@@ -5347,7 +5289,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         if (cleaned !== state.connectorName) {
           state.connectorName = cleaned;
           state.connectorNameDraft = cleaned || defaultConnectorName;
-          scanWebConsent();
           renderTop();
           renderBottom();
         }
@@ -5367,7 +5308,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (cleaned === state.connectorName) return;
       state.connectorName = cleaned;
       state.connectorNameDraft = cleaned || defaultConnectorName;
-      scanWebConsent();
       renderTop();
       renderBottom();
     });
@@ -5394,17 +5334,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
   }
 
-  // 注入轻量接管隐藏样式：被正上方流光卡片接管的原卡直接不占位置，点击瞬间离屏实体盒确保事件生效；
   // 一键激活工具期间临时静默隐藏原生 @ 菜单（保留几何与点击性，肉眼零闪烁）；
-  // 回复内本机路径旁轻量「打开位置」小图标按钮样式（深浅色通用，不干扰正文选中复制）
+  // 回复内本机路径旁轻量「打开位置」小图标按钮样式（仅本机模式启用，深浅色通用，不干扰正文选中复制）
   let hijackStyle = document.getElementById("gemini-bridge-hijack-style");
   if (!hijackStyle) {
     hijackStyle = document.createElement("style");
     hijackStyle.id = "gemini-bridge-hijack-style";
     hijackStyle.textContent =
-      '[data-gb-hijacked="1"]{display:none !important;}' +
       '[data-gb-file-cards-hidden="1"]{display:none !important;}' +
-      '[data-gb-hijacked="clicking"]{position:fixed !important;left:-9999px !important;top:-9999px !important;opacity:0 !important;pointer-events:none !important;}' +
       '[data-gb-chat-scroller="1"]::after{content:"";display:block;width:100%;height:var(--gb-chat-clearance,0px);flex:0 0 auto;pointer-events:none;}' +
       '[data-gb-activating-mention="1"] .cdk-overlay-container,[data-gb-activating-mention="1"] .cdk-overlay-pane,[data-gb-activating-mention="1"] [role="menu"],[data-gb-activating-mention="1"] [role="listbox"]{opacity:0 !important;pointer-events:none !important;transition:none !important;animation:none !important;}' +
       '.gb-path-reveal-btn{display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;width:19px;height:19px;margin:0 2px 0 4px;padding:0;border-radius:5px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);background:color-mix(in srgb,currentColor 7%,transparent);color:inherit;opacity:.68;cursor:pointer;line-height:1;transition:opacity .15s ease,background-color .15s ease,border-color .15s ease,color .15s ease,transform .12s ease;}' +
@@ -5413,8 +5350,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       '.gb-path-reveal-btn[data-state="busy"]{opacity:.48;cursor:wait;}' +
       '.gb-path-reveal-btn[data-state="ok"]{opacity:1;color:#1ea362;border-color:rgba(30,163,98,.48);background:rgba(30,163,98,.14);}' +
       '.gb-path-reveal-btn[data-state="error"]{opacity:1;color:#d93829;border-color:rgba(217,56,41,.48);background:rgba(217,56,41,.14);}' +
-      '.gb-path-reveal-btn:disabled,.gb-path-reveal-btn[data-remote-disabled="1"]{opacity:.36;cursor:not-allowed;filter:grayscale(.6);}' +
-      '.gb-path-reveal-btn:disabled:hover,.gb-path-reveal-btn[data-remote-disabled="1"]:hover{opacity:.36;color:inherit;border-color:color-mix(in srgb,currentColor 18%,transparent);background:color-mix(in srgb,currentColor 7%,transparent);}' +
       '.gb-path-reveal-toast{position:fixed;z-index:2147483645;max-width:340px;padding:6px 10px;border-radius:8px;font-size:12px;line-height:1.4;font-family:system-ui,-apple-system,sans-serif;color:#fff;background:rgba(20,24,33,.92);border:1px solid rgba(255,255,255,.14);box-shadow:0 8px 24px rgba(0,0,0,.28);pointer-events:none;}' +
       '.gb-path-reveal-toast[data-tone="error"]{background:rgba(166,34,26,.95);border-color:rgba(255,180,170,.3);}' +
       '.gb-file-cards{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:8px 0 2px;padding:0;font-family:"Google Sans","Inter","Noto Sans CJK SC",system-ui,-apple-system,sans-serif;}' +
@@ -5785,19 +5720,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     state.theme = nextTheme;
     topRoot.setAttribute("data-theme", nextTheme);
     bottomRoot.setAttribute("data-theme", nextTheme);
-  }
-
-  function setSkipWebConsent(enabled) {
-    state.skipWebConsent = Boolean(enabled);
-    if (state.skipWebConsent) state.handledFingerprints.clear();
-    if (typeof transport.setSkipWebConsent === "function") {
-      Promise.resolve(transport.setSkipWebConsent(state.skipWebConsent)).catch(() => {});
-    } else if (transport.mode !== "extension") {
-      try {
-        localStorage.setItem("gemini_bridge_skip_web_consent_v2", state.skipWebConsent ? "1" : "0");
-      } catch {}
-    }
-    scanWebConsent();
   }
 
   function closeDrawerWithSmoothIsland() {
@@ -6591,7 +6513,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return Boolean(
       (mcpSignal.active && !mcpSignal.passiveGlow) ||
         active.length > 0 ||
-        state.detectedConsentCards.length > 0 ||
         state.drawerTab ||
         state.connectorPicker
     );
@@ -7524,12 +7445,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (!req || !req.checked) return;
     state.riskConfirm = null;
 
-    if (req.kind === "skip_web") {
-      setSkipWebConsent(true);
-      renderAll();
-      return;
-    }
-
     if (req.kind === "auto_all") {
       const dash = state.dashboard;
       if (!dash || !state.selectedProjectId) return;
@@ -7891,53 +7806,21 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return grp;
   }
 
-  function buildSkipWebPolicyBlocks() {
-    const tipBlock = el("div", { class: "gb-risk-tip" }, [
-      el("strong", { text: tr("overlay.officialAuthTitle") }),
-      el("p", {
-        text: tr("overlay.officialAuthBody"),
-      }),
-    ]);
-
-    const policyLink = (item) =>
-      el("a", {
-        href: item.href,
-        target: "_blank",
-        rel: "noopener noreferrer",
-        text: tr(item.labelKey),
-      });
-
-    const warnBlock = el("div", { class: "gb-risk-warning" }, [
-      el("strong", { text: tr("overlay.platformRiskTitle") }),
-      el("p", {}, [
-        tr("overlay.platformRiskBefore"),
-        policyLink(POLICY_LINKS[0]),
-        tr("overlay.platformRiskOr"),
-        policyLink(POLICY_LINKS[1]),
-        tr("overlay.platformRiskAfter"),
-      ]),
-    ]);
-
-    return [tipBlock, warnBlock];
-  }
-
   function renderRiskConfirmBox() {
     const req = state.riskConfirm;
-    const isLocalAll = req.kind === "auto_all";
     const box = el("div", { class: "gb-risk-confirm", role: "alertdialog", "aria-label": tr("overlay.riskConfirmAria") });
     box.append(
       el("div", { class: "gb-risk-head" }, [
         el("span", { class: "gb-icon-badge", "data-tone": "danger" }, [svgIcon("alert", 14)]),
         el("h4", {
           class: "gb-risk-title",
-          text: isLocalAll ? tr("overlay.riskTitleAutoAll") : tr("overlay.riskTitleSkipWeb"),
+          text: tr("overlay.riskTitleAutoAll"),
         }),
       ]),
       el("p", {
         class: "gb-risk-msg",
-        text: isLocalAll ? tr("overlay.riskPromptLocal") : tr("overlay.riskPromptCloud"),
-      }),
-      ...(isLocalAll ? [] : buildSkipWebPolicyBlocks())
+        text: tr("overlay.riskPromptLocal"),
+      })
     );
 
     const checkbox = document.createElement("input");
@@ -8731,38 +8614,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
           );
         }
 
-        // 2. 摘要区开关：允许单独开启/关闭「自动跳过网页权限确认」（开启时弹出完整风险确认框）
-        const skipToggle = el("button", {
-          type: "button",
-          class: "gb-toggle-pill",
-          role: "switch",
-          "aria-checked": String(state.skipWebConsent),
-          "aria-label": tr("overlay.skipWebLabel"),
-        });
-        skipToggle.addEventListener("click", () => {
-          if (state.skipWebConsent) {
-            setSkipWebConsent(false);
-            renderAll();
-          } else {
-            state.riskConfirm = { kind: "skip_web", checked: false };
-            renderTop();
-          }
-        });
-
-        body.append(
-          el("div", { class: "gb-switch-row", "data-on": String(state.skipWebConsent) }, [
-            el("div", { class: "gb-switch-left" }, [
-              el("span", { class: "gb-icon-badge", "data-tone": state.skipWebConsent ? "cobalt" : "neutral" }, [
-                svgIcon("cloud", 13),
-              ]),
-              el("div", { class: "gb-switch-info" }, [
-                el("div", { class: "gb-switch-title", text: tr("overlay.skipWebLabel") }),
-              ]),
-            ]),
-            skipToggle,
-          ])
-        );
-
         if (state.policySaveState === "error") {
           const errRow = el(
             "div",
@@ -9292,225 +9143,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     return drawer;
   }
 
-  function syncHijackedCards(cards) {
-    const shouldHide = new Set();
-    for (const c of cards) {
-      const hostEl = c.hideEl || c.cardEl;
-      if (hostEl && hostEl.isConnected && !state.revealedCardEls.has(hostEl)) {
-        shouldHide.add(hostEl);
-      }
-    }
-    for (const elNode of document.querySelectorAll('[data-gb-hijacked="1"]')) {
-      if (!shouldHide.has(elNode)) {
-        elNode.removeAttribute("data-gb-hijacked");
-      }
-    }
-    for (const hostEl of shouldHide) {
-      if (hostEl.getAttribute("data-gb-hijacked") !== "1" && hostEl.getAttribute("data-gb-hijacked") !== "clicking") {
-        hostEl.setAttribute("data-gb-hijacked", "1");
-      }
-    }
-  }
-
-  function safeClickHiddenCardButton(card, targetBtn) {
-    const hostEl = card.hideEl || card.cardEl;
-    const wasHidden = Boolean(hostEl && hostEl.getAttribute("data-gb-hijacked") === "1");
-    if (hostEl) {
-      hostEl.setAttribute("data-gb-hijacked", "clicking");
-    }
-    targetBtn.click();
-    if (hostEl) {
-      setTimeout(() => {
-        if (hostEl.getAttribute("data-gb-hijacked") === "clicking") {
-          hostEl.removeAttribute("data-gb-hijacked");
-          if (wasHidden) scanWebConsent();
-        }
-      }, 360);
-    }
-  }
-
-  function actOnWebConsentCard(card, kind) {
-    if (!card) return;
-    const targetBtn =
-      kind === "once"
-        ? card.buttons.onceEl || card.buttons.unspecifiedEl
-        : kind === "persistent"
-          ? card.buttons.persistentEl
-          : card.buttons.denyEl;
-    if (!targetBtn || !targetBtn.isConnected) {
-      scanWebConsent();
-      return;
-    }
-    const hostEl = card.hideEl || card.cardEl;
-    state.handledCardEls.add(card.cardEl);
-    if (hostEl) state.handledCardEls.add(hostEl);
-    state.handledFingerprints.set(card.fingerprint, Date.now());
-    state.detectedConsentCards = state.detectedConsentCards.filter(
-      (c) => c.cardEl !== card.cardEl && (c.hideEl || c.cardEl) !== hostEl
-    );
-    safeClickHiddenCardButton(card, targetBtn);
-    syncHijackedCards(state.detectedConsentCards);
-    renderTop();
-    renderBottom();
-    // 网页卡放行后，后端可能会在 0.5~1.3 秒内生成需要本机确认的二次审批卡，主动快刷衔接
-    if (kind === "once" || kind === "persistent") {
-      setTimeout(() => refreshAll(false, true), 450);
-      setTimeout(() => refreshAll(false, true), 1300);
-    }
-  }
-
-  function renderWebConsentCard() {
-    const queue = state.detectedConsentCards;
-    if (queue.length === 0 || state.webCardMinimized) {
-      state.lastAnimatedWebFp = null;
-      return null;
-    }
-    if (state.webConsentIndex >= queue.length) state.webConsentIndex = 0;
-    const cardData = queue[state.webConsentIndex];
-    const highRisk = Boolean(cardData.risky);
-    const shouldAnimateEnter = state.lastAnimatedWebFp !== cardData.fingerprint;
-    state.lastAnimatedWebFp = cardData.fingerprint;
-
-    const durMs = 5600;
-    const delayStr = `-${((performance.now() % durMs) / 1000).toFixed(3)}s`;
-    const haloOrbit = el("div", { class: "gb-approval-orbit" });
-    haloOrbit.style.animationDelay = delayStr;
-    const ringOrbit = el("div", { class: "gb-approval-orbit" });
-    ringOrbit.style.animationDelay = delayStr;
-
-    const inner = el("div", { class: "gb-approval-body" });
-    const card = el(
-      "section",
-      {
-        class: "gb-approval",
-        "data-risk": highRisk ? "high" : "normal",
-        "data-status": "pending",
-        "data-animate": String(shouldAnimateEnter),
-        role: "region",
-        "aria-label": tr("overlay.webConsentAria", { title: cardData.title }),
-      },
-      [
-        el("div", { class: "gb-approval-halo", "aria-hidden": "true" }, [haloOrbit]),
-        el("div", { class: "gb-approval-ring", "aria-hidden": "true" }, [ringOrbit]),
-        inner,
-      ]
-    );
-
-    const headRight = el("div", { class: "gb-apr-right" }, [
-      el("span", { class: "gb-chip", "data-tone": highRisk ? "danger" : "warn", text: tr("overlay.webConsentBadge") }),
-    ]);
-
-    if (queue.length > 1) {
-      const prevBtn = el("button", { type: "button", class: "gb-mini-btn", title: tr("overlay.prevItem"), "aria-label": tr("overlay.prevItem") }, [
-        svgIcon("chevLeft", 13),
-      ]);
-      prevBtn.addEventListener("click", () => {
-        state.webConsentIndex = (state.webConsentIndex - 1 + queue.length) % queue.length;
-        renderTop();
-      });
-      const nextBtn = el("button", { type: "button", class: "gb-mini-btn", title: tr("overlay.nextItem"), "aria-label": tr("overlay.nextItem") }, [
-        svgIcon("chevRight", 13),
-      ]);
-      nextBtn.addEventListener("click", () => {
-        state.webConsentIndex = (state.webConsentIndex + 1) % queue.length;
-        renderTop();
-      });
-      headRight.append(
-        el("div", { class: "gb-pager" }, [
-          prevBtn,
-          el("span", { class: "gb-pager-num", text: `${state.webConsentIndex + 1}/${queue.length}` }),
-          nextBtn,
-        ])
-      );
-    }
-
-    const collapseBtn = el("button", { type: "button", class: "gb-mini-btn", title: tr("overlay.collapse"), "aria-label": tr("overlay.collapse") }, [
-      svgIcon("minus", 14),
-    ]);
-    collapseBtn.addEventListener("click", () => {
-      state.webCardMinimized = true;
-      renderTop();
-      renderBottom();
-    });
-    headRight.append(collapseBtn);
-
-    inner.append(
-      el("div", { class: "gb-apr-head" }, [
-        el("div", { class: "gb-apr-title-wrap" }, [
-          el("span", { class: "gb-icon-badge", "data-tone": highRisk ? "danger" : "cobalt" }, [
-            svgIcon(highRisk ? "alert" : "cloud", 13),
-          ]),
-          el("h3", { class: "gb-apr-title", text: cardData.title }),
-        ]),
-        headRight,
-      ])
-    );
-
-    const cmdBox = el("div", { class: "gb-cmd-box" });
-    if (cardData.source) {
-      cmdBox.append(el("div", { class: "gb-cmd-path", text: cardData.source }));
-    }
-    const subText =
-      cardData.detailText ||
-      tr("overlay.webConsentFallbackBody");
-    cmdBox.append(el("p", { class: "gb-cmd-impact", text: subText }));
-    inner.append(cmdBox);
-
-    const hostEl = cardData.hideEl || cardData.cardEl;
-    const isRevealed = Boolean(hostEl && state.revealedCardEls.has(hostEl));
-    const leftFoot = el("div", { class: "gb-apr-left" });
-    const locateBtn = el("button", {
-      type: "button",
-      class: "gb-link-btn",
-      text: isRevealed ? tr("overlay.webConsentHideOrig") : tr("overlay.webConsentShowOrig"),
-    });
-    locateBtn.addEventListener("click", () => {
-      if (!hostEl) return;
-      if (state.revealedCardEls.has(hostEl)) {
-        state.revealedCardEls.delete(hostEl);
-        syncHijackedCards(state.detectedConsentCards);
-      } else {
-        state.revealedCardEls.add(hostEl);
-        syncHijackedCards(state.detectedConsentCards);
-        hostEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
-      }
-      renderTop();
-    });
-    leftFoot.append(locateBtn);
-
-    const actions = el("div", { class: "gb-apr-actions" });
-    if (cardData.buttons.onceEl || cardData.buttons.unspecifiedEl) {
-      const onceBtn = el("button", {
-        type: "button",
-        class: "gb-btn-primary",
-        text: cardData.buttons.onceEl ? tr("overlay.allowOnce") : tr("overlay.webConsentAllow"),
-      });
-      onceBtn.addEventListener("click", () => actOnWebConsentCard(cardData, "once"));
-      actions.append(onceBtn);
-    }
-    if (cardData.buttons.persistentEl) {
-      const persistBtn = el("button", {
-        type: "button",
-        class: "gb-btn-tonal",
-        text: tr("overlay.webConsentAlwaysAllow"),
-      });
-      persistBtn.addEventListener("click", () => actOnWebConsentCard(cardData, "persistent"));
-      actions.append(persistBtn);
-    }
-    if (cardData.buttons.denyEl) {
-      const denyBtn = el("button", {
-        type: "button",
-        class: "gb-btn-danger",
-        text: tr("overlay.deny"),
-      });
-      denyBtn.addEventListener("click", () => actOnWebConsentCard(cardData, "deny"));
-      actions.append(denyBtn);
-    }
-
-    inner.append(el("div", { class: "gb-apr-foot" }, [leftFoot, actions]));
-    return card;
-  }
-
   function renderConnectorPickerCard() {
     const picker = state.connectorPicker;
     if (!picker) return null;
@@ -9625,9 +9257,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const approvalNode = renderApprovalCard();
     if (approvalNode) {
       stack.append(approvalNode);
-    } else {
-      const webNode = renderWebConsentCard();
-      if (webNode) stack.append(webNode);
     }
 
     // 用户正在插话输入框打字或使用输入法组词时，若无审批/提示/弹窗抢占，原地仅刷新插话列表而不销毁 textarea
@@ -9823,22 +9452,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       };
     }
 
-    // 4) 待确认的本机审批或网页确认卡（与上方确认卡片同步转速和相位）
+    // 4) 待确认的本机审批（与上方确认卡片同步转速和相位）
     const pendingApp = state.approvals.find((a) => a.status === "pending");
     if (pendingApp) {
       return {
         active: true,
         mode: "pending",
         risk: isHighRiskItem(pendingApp) ? "high" : "normal",
-        label: null,
-      };
-    }
-    if (state.detectedConsentCards.length > 0) {
-      const hasRisky = state.detectedConsentCards.some((c) => c.risky);
-      return {
-        active: true,
-        mode: "pending",
-        risk: hasRisky ? "high" : "normal",
         label: null,
       };
     }
@@ -9899,8 +9519,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const hasPoppedCard = Boolean(
       state.drawerTab ||
         state.connectorPicker ||
-        (active.length > 0 && !state.cardMinimized) ||
-        (state.detectedConsentCards.length > 0 && !state.webCardMinimized)
+        (active.length > 0 && !state.cardMinimized)
     );
     const dotState =
       svcState === "ready" && mcpSignal.active
@@ -9916,7 +9535,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const hasUrgentIslandActivity = Boolean(
       (mcpSignal.active && !mcpSignal.passiveGlow) ||
         active.length > 0 ||
-        state.detectedConsentCards.length > 0 ||
         state.drawerTab ||
         state.connectorPicker
     );
@@ -10034,27 +9652,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         renderAll();
       });
       midExtras.push(pendingBtn);
-    }
-
-    if (state.detectedConsentCards.length > 0) {
-      const count = state.detectedConsentCards.length;
-      const consentChip = el("button", {
-        type: "button",
-        class: "gb-bar-btn",
-        "data-tone": "warn",
-        text: count > 1 ? tr("overlay.barWebConsentCount", { count }) : tr("overlay.webConsentBadge"),
-      });
-      consentChip.addEventListener("click", () => {
-        if (state.drawerTab) {
-          state.drawerTab = null;
-          state.webCardMinimized = false;
-        } else {
-          state.webCardMinimized = !state.webCardMinimized;
-        }
-        renderTop();
-        renderBottom();
-      });
-      midExtras.push(consentChip);
     }
 
     const right = el("div", { class: "gb-bar-right" });
@@ -10448,51 +10045,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     renderBottom();
   }
 
-  function scanWebConsent() {
-    const cards = scanGeminiConsentCards(document, topHost).filter((c) => !bottomHost.contains(c.cardEl));
-
-    // 开启「自动跳过网页权限确认」时彻底放开，自动跳过页面上所有确认卡（不再按连接名或命令源拦截）；
-    // 关闭时仅将当前已配置 Bridge 连接的网页确认卡接管展示到灵动岛，其他应用保留原生卡片。
-    const allowedConsentSources = [effectiveConnectorName()];
-    const bridgeOrigin = state.dashboard?.service?.origin || "";
-    const now = Date.now();
-    const COOLDOWN_MS = 500;
-    const remaining = [];
-    const prevSig = state.detectedConsentCards.map((c) => c.fingerprint).join("|");
-    const prevCount = state.detectedConsentCards.length;
-    for (const card of cards) {
-      const hostEl = card.hideEl || card.cardEl;
-      if (state.handledCardEls.has(card.cardEl) || (hostEl && state.handledCardEls.has(hostEl))) continue;
-      const lastHandledAt = state.handledFingerprints.get(card.fingerprint) ?? 0;
-      const recentlyHandled = now - lastHandledAt < COOLDOWN_MS;
-      if (state.skipWebConsent) {
-        if (!recentlyHandled) {
-          const targetBtn = pickAutoWebConsentButton(card.buttons);
-          if (targetBtn) {
-            state.handledCardEls.add(card.cardEl);
-            if (hostEl) state.handledCardEls.add(hostEl);
-            state.handledFingerprints.set(card.fingerprint, now);
-            safeClickHiddenCardButton(card, targetBtn);
-            continue;
-          }
-        }
-        continue;
-      }
-      if (!isBridgeConsentCard(card, allowedConsentSources, { bridgeOrigin })) {
-        continue;
-      }
-      remaining.push(card);
-    }
-    const nextSig = remaining.map((c) => c.fingerprint).join("|");
-    state.detectedConsentCards = remaining;
-    syncHijackedCards(remaining);
-    if (remaining.length > prevCount) state.webCardMinimized = false;
-    if (nextSig !== prevSig) {
-      renderTop();
-      renderBottom();
-    }
-  }
-
   let pathRevealToastEl = null;
   let pathRevealToastTimer = null;
 
@@ -10510,11 +10062,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (isRemoteMonitor(dash)) return false;
     if (dash?.capabilities?.fileCards === true) return false;
     return Boolean(dash?.capabilities?.pathReveal) && typeof transport.revealPath === "function";
-  }
-
-  function shouldRenderDisabledRevealPath() {
-    const dash = state.dashboard;
-    return isRemoteMonitor(dash) && dash?.service?.state === "ready" && (dash?.projects?.length ?? 0) > 0;
   }
 
   function clearPathRevealToast() {
@@ -10562,27 +10109,20 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     btn.replaceChildren(svgIcon(iconName, 12));
   }
 
-  function createPathRevealButton(targetPath, { remoteDisabled = false } = {}) {
+  function createPathRevealButton(targetPath) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "gb-path-reveal-btn";
     btn.setAttribute("data-gb-path-reveal", "1");
     btn.setAttribute("data-gb-path", targetPath);
     btn.setAttribute("data-state", "idle");
-    const labelText = remoteDisabled
-      ? tr("remote.pathRevealDisabledHint", { path: targetPath })
-      : tr("overlay.revealPathTitle", { path: targetPath });
+    const labelText = tr("overlay.revealPathTitle", { path: targetPath });
     btn.setAttribute("title", labelText);
     btn.setAttribute("aria-label", labelText);
-    if (remoteDisabled) {
-      btn.disabled = true;
-      btn.setAttribute("data-remote-disabled", "1");
-    }
     btn.append(svgIcon("folder", 12));
 
     let resetTimer = null;
     btn.addEventListener("click", async (event) => {
-      if (btn.disabled || btn.getAttribute("data-remote-disabled") === "1") return;
       // 防御网页恶意脚本伪造点击：真实扩展环境下仅响应用户真实点击
       if (transport.mode === "extension" && event && event.isTrusted !== true) {
         return;
@@ -10806,15 +10346,13 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   const revealScanCache = new WeakMap();
 
   function scanRevealablePaths() {
-    const canReveal = canRevealPath();
-    const showDisabledRemote = !canReveal && shouldRenderDisabledRevealPath();
-    if (!canReveal && !showDisabledRemote) {
+    if (!canRevealPath()) {
       clearRevealablePathButtons();
       return;
     }
     const projects = state.dashboard?.projects ?? [];
     const hasWorkspace = projects.length > 0;
-    const projectsKey = `${showDisabledRemote ? "remote:" : "local:"}${projects.map((p) => `${p?.id || ""}:${p?.path || ""}`).join("|")}`;
+    const projectsKey = projects.map((p) => `${p?.id || ""}:${p?.path || ""}`).join("|");
     const blockParentDirs = new Map();
     const codes = document.querySelectorAll("code");
     for (const codeEl of codes) {
@@ -10871,17 +10409,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         blockParentDirs.set(blockEl, nextDir);
       }
       if (hasBtn) {
-        const labelText = showDisabledRemote
-          ? tr("remote.pathRevealDisabledHint", { path: resolvedPath })
-          : tr("overlay.revealPathTitle", { path: resolvedPath });
         if (existingNext.getAttribute("data-gb-path") !== resolvedPath) {
           existingNext.setAttribute("data-gb-path", resolvedPath);
+          existingNext.setAttribute("title", tr("overlay.revealPathTitle", { path: resolvedPath }));
+          existingNext.setAttribute("aria-label", tr("overlay.revealPathTitle", { path: resolvedPath }));
         }
-        existingNext.disabled = showDisabledRemote;
-        if (showDisabledRemote) existingNext.setAttribute("data-remote-disabled", "1");
-        else existingNext.removeAttribute("data-remote-disabled");
-        existingNext.setAttribute("title", labelText);
-        existingNext.setAttribute("aria-label", labelText);
         revealScanCache.set(codeEl, {
           projectsKey,
           rawText,
@@ -10893,7 +10425,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         });
         continue;
       }
-      const btn = createPathRevealButton(resolvedPath, { remoteDisabled: showDisabledRemote });
+      const btn = createPathRevealButton(resolvedPath);
       codeEl.parentElement.insertBefore(btn, codeEl.nextSibling);
       revealScanCache.set(codeEl, {
         projectsKey,
@@ -11051,8 +10583,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         } else if (
           silent &&
           isTypingInNoteInput() &&
-          activeApprovals().length === 0 &&
-          state.detectedConsentCards.length === 0
+          activeApprovals().length === 0
         ) {
           renderBottom();
           renderTop();
@@ -11173,7 +10704,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     if (hadPending || (location.pathname || "/") !== lastPathname) {
       scheduleTrack(320, false);
     }
-    scanWebConsent();
     scanRevealablePaths();
     scanFileCardBlocks();
     scanDomMcpActivity();
@@ -11191,16 +10721,12 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
   }, 220);
 
-  const CONSENT_CARD_SELECTOR = "remy-confirmation-card-v2, remy-confirmation-card, [data-preview-consent-card]";
-  const MAX_INSTANT_CONSENT_CHECKS = 24;
   const observer = new MutationObserver((records) => {
     if (document.hidden) {
       pendingVisibleRescan = true;
       return;
     }
     let external = false;
-    let instantConsent = false;
-    let checkedAdded = 0;
     for (const rec of records) {
       const t = rec.target;
       if (!t) continue;
@@ -11234,39 +10760,11 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         if (allBridgeNodes) continue;
       }
       external = true;
-      if (!instantConsent && addedNodes && addedNodes.length > 0 && checkedAdded < MAX_INSTANT_CONSENT_CHECKS) {
-        for (let i = 0; i < addedNodes.length && checkedAdded < MAX_INSTANT_CONSENT_CHECKS; i++) {
-          const added = addedNodes[i];
-          if (!(added instanceof Element)) continue;
-          checkedAdded += 1;
-          const tag = added.tagName;
-          if (
-            tag === "REMY-CONFIRMATION-CARD-V2" ||
-            tag === "REMY-CONFIRMATION-CARD" ||
-            added.hasAttribute?.("data-preview-consent-card") ||
-            added.matches?.(CONSENT_CARD_SELECTOR)
-          ) {
-            instantConsent = true;
-            break;
-          }
-          // 仅对浅层/小型新增子树做即时探测，切会话挂载大段历史 DOM 时交给防抖后的统一扫描，避免阻塞主线程
-          if (added.childElementCount > 0 && added.childElementCount <= 12) {
-            if (added.querySelector?.(CONSENT_CARD_SELECTOR)) {
-              instantConsent = true;
-              break;
-            }
-          }
-        }
-      }
     }
     if (!external) return;
     // 路由切换（新对话 <-> 旧对话）0ms 立即启动穿梭跟踪，不被流式打字防抖推迟
     if ((location.pathname || "/") !== lastPathname) {
       scheduleTrack(560, true);
-    }
-    // 发现网页确认卡刚挂载时 0ms 同步隐藏接管，彻底消除首帧闪烁
-    if (instantConsent) {
-      scanWebConsent();
     }
     // 已校验过的文件卡片若被框架重挂，0ms 同步恢复隐藏并重插卡片，避免发送新消息时闪回原文
     if (resolvedFileCardsCache.size > 0 && canUseFileCards()) {
@@ -11280,7 +10778,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
         return;
       }
       syncAnchors(true);
-      scanWebConsent();
       scanRevealablePaths();
       scanFileCardBlocks();
       scanDomMcpActivity();
@@ -11321,7 +10818,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
   syncAnchors();
   scheduleTrack(600);
   refreshAll(true, false);
-  scanWebConsent();
   if (typeof transport.checkUpdate === "function" || transport.mode === "extension") {
     const initialDelay = typeof transport.checkUpdate === "function" && transport.mode !== "extension" ? 0 : 2400;
     updateCheckTimer = setTimeout(() => {
@@ -11334,7 +10830,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     destroyed = true;
     document.removeEventListener?.("gemini-bridge:overlay-replace", onOverlayReplace);
     unsubLangChange?.();
-    unsubSkipStorage?.();
     unsubConnectorStorage?.();
     unsubRemoteStorage?.();
     bottomRoot.removeEventListener("mouseenter", onIslandMouseEnter);
@@ -11355,9 +10850,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     cancelShuttle();
     restorePaddedContainer();
     restoreChatClearance();
-    for (const elNode of document.querySelectorAll("[data-gb-hijacked]")) {
-      elNode.removeAttribute("data-gb-hijacked");
-    }
     clearRevealablePathButtons();
     document.documentElement?.removeAttribute?.("data-gb-activating-mention");
     hijackStyle?.remove();
@@ -11392,7 +10884,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       state.riskConfirm = null;
       renderAll();
     },
-    rescanConsent: () => scanWebConsent(),
+    rescanConsent: () => {},
     rescanPaths: () => {
       scanRevealablePaths();
       scanFileCardBlocks();
