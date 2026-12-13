@@ -10,11 +10,16 @@ from unittest.mock import patch
 import httpx
 
 from gemini_bridge.call_log import (
-    CALL_LOGGER_NAME,
+    _display_width,
+    _format_elapsed,
+    _pad_display,
+    _shorten_path,
     configure_call_logging,
     sanitize_args,
     sanitize_http_path,
+    summarize_args,
     summarize_result,
+    tool_display_name,
 )
 from gemini_bridge.cli import main as cli_main
 from gemini_bridge.i18n import save_ui_lang_pref
@@ -44,6 +49,77 @@ class CallLogTests(unittest.TestCase):
         self.assertNotIn("secret-tok", rendered)
         self.assertIn("<truncated 800 chars>", rendered)
 
+    def test_semantic_summarize_args_and_result_remove_noise(self):
+        self.assertEqual(
+            summarize_args("read_lines", {
+                "path": "szxy-campus-security/szxy-security-microserver-surveillance/src/main/java/com/lezhi/szxy/security/surveillance/core/service/impl/AfAiWarningItemServiceImpl.java",
+                "start_line": 340,
+                "max_lines": 90,
+                "session_id": "GB-SECRET-1234",
+            }, short_path=True),
+            "szxy-campus-security/…/impl/AfAiWarningItemServiceImpl.java (L340, 90行)",
+        )
+        self.assertNotIn("session_id", summarize_args("search_files", {
+            "query": "WarningPushEvent",
+            "mode": "text",
+            "under": "szxy-campus-security/szxy-security-microserver-surveillance",
+            "session_id": "GB-SECRET-1234",
+        }))
+        self.assertEqual(
+            summarize_args("read_project_files", {
+                "files": [
+                    {"path": "a/b/First.java"},
+                    {"path": "a/b/Second.java"},
+                    {"path": "a/b/Third.java"},
+                    {"path": "a/b/Fourth.java"},
+                ],
+                "session_id": "GB-SECRET",
+            }),
+            "4 个文件 (First.java, Second.java, Third.java...)",
+        )
+        self.assertEqual(
+            summarize_result(
+                {"path": "D:\\repo\\App.java", "sha256": "abc123", "start_line": 340, "total_lines": 500, "next_line": 430, "text": "..."},
+                tool_name="read_lines",
+            ),
+            ("succeeded", "读取 90 行 (L340-429 / 共 500 行)"),
+        )
+        self.assertEqual(
+            summarize_result(
+                {"checkout": "D:\\repo", "matches": [{"path": "a.java"}, {"path": "b.java"}, {"path": "a.java"}]},
+                tool_name="search_files",
+            ),
+            ("succeeded", "命中 3 处 (2 个文件)"),
+        )
+        self.assertEqual(
+            summarize_result(
+                {"checkout": "D:\\repo", "results": [{"requested_path": "a/Foo.java", "ok": True}, {"requested_path": "b/Bar.java", "ok": False}]},
+                tool_name="read_project_files",
+            ),
+            ("succeeded", "成功 1/2 个文件 (Foo.java)"),
+        )
+        self.assertEqual(
+            summarize_result(
+                {"path": "D:\\repo", "entries": [{"name": "src"}, {"name": "tests"}]},
+                tool_name="list_directory",
+            ),
+            ("succeeded", "共 2 项 (src, tests)"),
+        )
+
+    def test_format_elapsed_and_shorten_path(self):
+        self.assertEqual(_format_elapsed(218), "218ms")
+        self.assertEqual(_format_elapsed(15891), "15.9s")
+        self.assertEqual(tool_display_name("read_lines"), "按行读取代码")
+        self.assertEqual(tool_display_name("search_files"), "搜索文件与代码")
+        self.assertEqual(tool_display_name("read_project_files"), "批量读取项目文件")
+        self.assertEqual(tool_display_name("custom_tool_xyz"), "custom_tool_xyz")
+        self.assertEqual(_display_width("按行读取代码"), 12)
+        self.assertEqual(_display_width(_pad_display("按行读取代码", 22)), 22)
+        self.assertEqual(_display_width(_pad_display("HTTP 请求", 22)), 22)
+        short = _shorten_path("szxy-campus-security/szxy-security-microserver-surveillance/src/main/java/impl/AfAiWarningItemServiceImpl.java")
+        self.assertEqual(short, "szxy-campus-security/…/impl/AfAiWarningItemServiceImpl.java")
+        self.assertEqual(_shorten_path("backend/call_log.py"), "backend/call_log.py")
+
     def test_sanitize_http_path_masks_tickets(self):
         self.assertEqual(sanitize_http_path("/owner/abc123def456"), "/owner/<ticket>")
         self.assertEqual(sanitize_http_path("/upload/tok_xyz"), "/upload/<ticket>")
@@ -58,6 +134,7 @@ class CallLogTests(unittest.TestCase):
         status, summary = summarize_result({"exit_code": 1, "stderr": "boom"})
         self.assertEqual(status, "failed")
         self.assertIn("exit=1", summary)
+        self.assertIn("boom", summary)
 
     def test_rotating_file_handler_rotates_within_backup_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,7 +159,7 @@ class CallLogTests(unittest.TestCase):
             proj = Path(proj_parent) / "demo"
             state.mkdir()
             proj.mkdir()
-            (proj / "hello.txt").write_text("hello", encoding="utf-8")
+            (proj / "hello.txt").write_text("hello\nworld\n", encoding="utf-8")
             save_ui_lang_pref(state, "zh-CN")
             (state / "projects.json").write_text(json.dumps({
                 "default": "demo",
@@ -147,9 +224,17 @@ class CallLogTests(unittest.TestCase):
                             })
                             self.assertEqual(r_list.status_code, 200)
 
-                            r_write = await client.post("/mcp", json={
+                            r_lines = await client.post("/mcp", json={
                                 "jsonrpc": "2.0",
                                 "id": 2,
+                                "method": "tools/call",
+                                "params": {"name": "read_lines", "arguments": {"path": "hello.txt", "start_line": 1, "max_lines": 10}},
+                            })
+                            self.assertEqual(r_lines.status_code, 200)
+
+                            r_write = await client.post("/mcp", json={
+                                "jsonrpc": "2.0",
+                                "id": 3,
                                 "method": "tools/call",
                                 "params": {
                                     "name": "write_file",
@@ -161,7 +246,7 @@ class CallLogTests(unittest.TestCase):
                             r_unauth = await client.post(
                                 "/mcp",
                                 headers={"Accept": "application/json, text/event-stream", "Authorization": ""},
-                                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                                json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
                             )
                             self.assertGreaterEqual(r_unauth.status_code, 400)
 
@@ -171,16 +256,33 @@ class CallLogTests(unittest.TestCase):
 
             console_text = stdout_buf.getvalue()
             file_text = log_path.read_text(encoding="utf-8")
-            for text in (console_text, file_text):
-                self.assertNotIn("/healthz", text)
-                self.assertIn("[HTTP] GET /.well-known/oauth-protected-resource/mcp status=200", text)
-                self.assertIn("[HTTP] POST /mcp status=401", text)
-                self.assertIn("[MCP ->] tool=list_directory", text)
-                self.assertIn("[MCP <-] tool=list_directory", text)
-                self.assertIn("[MCP ->] tool=write_file", text)
-                self.assertIn("<truncated 700 chars>", text)
-                self.assertIn("[MCP <-] tool=write_file", text)
-                self.assertIn("status=pending", text)
+
+            # 控制台输出紧凑可视化单行，使用中文动作名，不含原始 JSON 与 sha256/session_id 噪音
+            self.assertNotIn("/healthz", console_text)
+            self.assertNotIn("sha256", console_text)
+            self.assertNotIn("session_id", console_text)
+            self.assertIn("▶ 浏览目录", console_text)
+            self.assertIn("共 1 项 (hello.txt)", console_text)
+            self.assertIn("▶ 按行读取代码", console_text)
+            self.assertIn("hello.txt (L1, 10行)", console_text)
+            self.assertIn("读取 2 行 (L1-2 / 共 2 行)", console_text)
+            self.assertIn("▶ 写入文件", console_text)
+            self.assertIn("out.txt (700 字符)", console_text)
+            self.assertIn("⏳ 写入文件", console_text)
+            self.assertIn("approval=", console_text)
+            self.assertIn("✓ HTTP 请求", console_text)
+            self.assertIn("✗ HTTP 请求", console_text)
+
+            # 轮转日志文件保留完整结构化纯文本且绝无 ANSI 转义码
+            self.assertNotIn("\x1b[", file_text)
+            self.assertNotIn("/healthz", file_text)
+            self.assertNotIn("sha256", file_text)
+            self.assertIn("[HTTP] GET /.well-known/oauth-protected-resource/mcp status=200", file_text)
+            self.assertIn("[HTTP] POST /mcp status=401", file_text)
+            self.assertIn("[MCP ->] action=浏览目录 tool=list_directory", file_text)
+            self.assertIn("[MCP <-] action=按行读取代码 tool=read_lines", file_text)
+            self.assertIn("[MCP <-] action=写入文件 tool=write_file", file_text)
+            self.assertIn("status=pending", file_text)
 
     def test_cli_accepts_verbose_and_log_flags(self):
         out = StringIO()
