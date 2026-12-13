@@ -193,8 +193,3 @@ export async function restartDesktopService(config) {
   if (!IS_DESKTOP) return { ok: false, error: "仅独立桌面伴侣支持此操作" };
   return realApi.restartDesktopService(config);
 }
-
-export async function rotateSecretUrl() {
-  if (!IS_DESKTOP) return { ok: false, error: "仅独立桌面伴侣支持此操作" };
-  return realApi.rotateSecretUrl();
-}

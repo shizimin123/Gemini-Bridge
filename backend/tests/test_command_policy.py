@@ -217,7 +217,7 @@ class CommandPolicyTests(unittest.TestCase):
             (state / "projects.json").write_text(json.dumps({
                 "default": "demo", "projects": {"demo": {"root": str(proj), "tasks": {}, "instructions": []}},
             }))
-            origin, secret, nonce = "https://svc-test.example", "svc-test-secret-0123456789abcdef", "nonce-xyz"
+            origin, nonce = "https://svc-test.example", "nonce-xyz"
             calls = []
 
             def flaky_purge(_self):
@@ -239,7 +239,6 @@ class CommandPolicyTests(unittest.TestCase):
                      patch("gemini_bridge.service.asyncio.sleep", side_effect=fast_cleanup_sleep):
                     app = build_app(
                         state, 48777, origin, nonce=nonce, plugins=[],
-                        auth_mode="secret-url", secret_token=secret,
                     )
                     async with app.router.lifespan_context(app), httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=app), base_url=origin,

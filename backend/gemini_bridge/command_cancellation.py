@@ -5,8 +5,6 @@ import anyio
 from mcp import types
 from mcp.server.auth.middleware.auth_context import get_access_token
 
-from .permission_engine import secret_url_subject
-
 MAX_NOTIFICATION = 8192
 
 
@@ -35,7 +33,7 @@ class CommandCancellation:
 
         async def endpoint(scope, receive, send):
             token = get_access_token()
-            subject = token.subject if token is not None else secret_url_subject.get()
+            subject = token.subject if token is not None else None
             if scope.get("method") != "POST" or not subject or not self.calls:
                 return await original(scope, receive, send)
             body = bytearray()

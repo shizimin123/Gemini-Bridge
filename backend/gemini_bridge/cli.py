@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from . import __version__
+from .call_log import configure_call_logging
 from .i18n import t
 from .reply_cli import add_reply_arguments, submit_reply
 from .settings import port_number, read_json, state_dir, state_lock, validate_origin, write_json
@@ -879,14 +880,33 @@ def _resolve_tunnel_context(mode, args, port, *, directory=None):
     return contextlib.nullcontext((validate_origin(origin_arg, port), None))
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _configure_logging_from_args(args) -> tuple[Path | None, int, int]:
+    verbose = bool(getattr(args, "verbose", False)) or _env_flag("GEMINI_BRIDGE_VERBOSE")
+    raw_log = getattr(args, "log_file", None) or os.environ.get("GEMINI_BRIDGE_LOG_FILE") or None
+    log_path = Path(raw_log).expanduser() if raw_log else None
+    max_mb = max(1, int(getattr(args, "log_max_mb", None) or 10))
+    backups = max(1, int(getattr(args, "log_backups", None) or 5))
+    configure_call_logging(
+        verbose=verbose,
+        log_file=log_path,
+        max_bytes=max_mb * 1024 * 1024,
+        backup_count=backups,
+    )
+    return log_path, max_mb, backups
+
+
 def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_tunnel=None):
-    from .owner_auth import ensure_secret_url_token
     from .service import server
 
     run_mode = mode or args.command
     auth_mode = getattr(args, "auth", None) or "oauth"
-    if auth_mode not in ("oauth", "secret-url"):
+    if auth_mode != "oauth":
         raise ValueError(f"Unsupported auth mode: {auth_mode!r}")
+    log_path, log_max_mb, log_backups = _configure_logging_from_args(args)
     port = port_number(args.port)
     with state_lock(directory), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         if not (directory / "projects.json").exists():
@@ -930,12 +950,11 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
         )
         with tunnel as (origin, cloudflared):
             nonce = secrets.token_urlsafe(24)
-            secret_token = ensure_secret_url_token(directory) if auth_mode == "secret-url" else None
-            mcp_path = f"/mcp/{secret_token}" if secret_token else "/mcp"
+            mcp_path = "/mcp"
             service = server(
                 directory, port, origin, power=args.enable_power,
                 plugins=[] if args.no_plugins else args.plugin, nonce=nonce,
-                auth_mode=auth_mode, secret_token=secret_token,
+                auth_mode=auth_mode,
                 approval_wait=getattr(args, "approval_wait", None),
             )
             runtime = directory / "runtime.json"
@@ -965,6 +984,8 @@ def run(directory, args, *, mode=None, on_ready=None, stop_event=None, external_
                 threading.Thread(target=watch_stop, daemon=True).start()
             try:
                 print(f"MCP endpoint: {origin}{mcp_path}", flush=True)
+                if log_path is not None:
+                    print(f"Call log file: {log_path} (max {log_max_mb} MB x {log_backups} backups)", flush=True)
                 service.run(sockets=[listener])
             finally:
                 run_finished.set()
@@ -979,11 +1000,12 @@ def run_app(directory, args):
     if not guard.acquire():
         guard.signal_existing()
         return
+    _configure_logging_from_args(args)
 
     saved = load_desktop_prefs(directory)
     initial_config = {
         "mode": args.mode if args.mode is not None else saved["mode"],
-        "authMode": args.auth if args.auth is not None else saved["authMode"],
+        "authMode": "oauth",
         "origin": args.origin if args.origin is not None else saved["origin"],
         "tunnelToken": args.tunnel_token if args.tunnel_token is not None else saved["tunnelToken"],
         "port": args.port if args.port is not None else saved["port"],
@@ -1064,15 +1086,38 @@ def main(argv=None):
         serve.add_argument("--origin", help="Public HTTPS origin for reverse proxy or Cloudflare Named Tunnel")
         serve.add_argument(
             "--auth",
-            choices=("oauth", "secret-url"),
+            choices=("oauth",),
             default=None if name == "app" else "oauth",
-            help="Authentication mode: standard OAuth 2.1 or 256-bit secret-url for direct desktop client linking",
+            help="Authentication mode: standard OAuth 2.1",
         )
         serve.add_argument(
             "--approval-wait",
             type=float,
             default=None,
             help="Seconds to wait for quick local approval before returning pending (0-45; env GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS)",
+        )
+        serve.add_argument(
+            "-v", "--verbose",
+            action="store_true",
+            help="Print redacted MCP tool calls, approvals, and key HTTP logs to stdout (env GEMINI_BRIDGE_VERBOSE=1)",
+        )
+        serve.add_argument(
+            "--log-file",
+            type=Path,
+            default=None,
+            help="Write rotating structured call logs to this file (env GEMINI_BRIDGE_LOG_FILE)",
+        )
+        serve.add_argument(
+            "--log-max-mb",
+            type=int,
+            default=10,
+            help="Max size in MB per rotated call log file (default 10)",
+        )
+        serve.add_argument(
+            "--log-backups",
+            type=int,
+            default=5,
+            help="Number of rotated call log backup files to keep (default 5)",
         )
         if name in ("tunnel", "app"):
             serve.add_argument("--tunnel-token", help="Cloudflare Named Tunnel token for a fixed HTTPS domain")

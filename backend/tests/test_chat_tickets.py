@@ -13,7 +13,7 @@ from gemini_bridge.control_store import Problem, Store
 from gemini_bridge.files import add_file_tools
 from gemini_bridge.i18n import save_ui_lang_pref
 from gemini_bridge.native_host import dispatch
-from gemini_bridge.owner_auth import OwnerAuth, secret_connection_id
+from gemini_bridge.owner_auth import OwnerAuth, digest
 from gemini_bridge.permission_engine import Permissions, ProtectedMCP
 from gemini_bridge.permission_scope import Scope
 from gemini_bridge.plugins import PluginContext
@@ -170,10 +170,12 @@ class ChatTicketTests(unittest.TestCase):
             project.mkdir()
             (state / "projects.json").write_text(json.dumps({"default": "demo", "projects": {
                 "demo": {"root": str(project), "tasks": {}, "instructions": []}}}))
-            origin, secret = "https://tickets.example", "test-connection"
-            cid = secret_connection_id(secret)
-            app = build_app(state, 48765, origin, nonce="fixture", plugins=[],
-                            auth_mode="secret-url", secret_token=secret)
+            origin = "https://tickets.example"
+            owner = OwnerAuth(state / "owner.sqlite3", origin, "fixture")
+            with owner.tx() as db:
+                tok = owner.issue(db, "test-client")
+            cid = owner.connection_id(digest(tok.refresh_token))
+            app = build_app(state, 48765, origin, nonce="fixture", plugins=[])
 
             def native(op, **fields):
                 with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
@@ -184,10 +186,10 @@ class ChatTicketTests(unittest.TestCase):
             async def exercise():
                 async with app.router.lifespan_context(app), httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url=origin,
-                    headers={"Accept": "application/json, text/event-stream"},
+                    headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
                 ) as client:
                     async def request(method, **params):
-                        reply = await client.post("/mcp/" + secret, json={
+                        reply = await client.post("/mcp", json={
                             "jsonrpc": "2.0", "id": 1, "method": method, "params": params})
                         return reply.json()["result"]
 
@@ -224,10 +226,12 @@ class ChatTicketTests(unittest.TestCase):
             (project / "readme.txt").write_text("hello")
             (state / "projects.json").write_text(json.dumps({"default": "demo", "projects": {
                 "demo": {"root": str(project), "tasks": {}, "instructions": []}}}))
-            origin, secret = "https://modes.example", "session-modes-test"
-            cid = secret_connection_id(secret)
-            app = build_app(state, 48766, origin, nonce="fixture", plugins=[],
-                            auth_mode="secret-url", secret_token=secret)
+            origin = "https://modes.example"
+            owner = OwnerAuth(state / "owner.sqlite3", origin, "fixture")
+            with owner.tx() as db:
+                tok = owner.issue(db, "test-client")
+            cid = owner.connection_id(digest(tok.refresh_token))
+            app = build_app(state, 48766, origin, nonce="fixture", plugins=[])
 
             def native(op, **fields):
                 with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
@@ -238,10 +242,10 @@ class ChatTicketTests(unittest.TestCase):
             async def exercise():
                 async with app.router.lifespan_context(app), httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url=origin,
-                    headers={"Accept": "application/json, text/event-stream"},
+                    headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
                 ) as client:
                     async def call_tool(name, **arguments):
-                        reply = await client.post("/mcp/" + secret, json={
+                        reply = await client.post("/mcp", json={
                             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                             "params": {"name": name, "arguments": arguments}})
                         return reply.json()["result"]
@@ -452,10 +456,12 @@ class ChatTicketTests(unittest.TestCase):
                     "beta": {"root": str(beta), "tasks": {}, "instructions": []},
                 },
             }))
-            origin, secret = "https://session-projects.example", "session-projects-test"
-            cid = secret_connection_id(secret)
-            app = build_app(state, 48767, origin, nonce="fixture", plugins=[],
-                            auth_mode="secret-url", secret_token=secret)
+            origin = "https://session-projects.example"
+            owner = OwnerAuth(state / "owner.sqlite3", origin, "fixture")
+            with owner.tx() as db:
+                tok = owner.issue(db, "test-client")
+            cid = owner.connection_id(digest(tok.refresh_token))
+            app = build_app(state, 48767, origin, nonce="fixture", plugins=[])
 
             def native_raw(op, **fields):
                 with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
@@ -469,10 +475,10 @@ class ChatTicketTests(unittest.TestCase):
             async def exercise():
                 async with app.router.lifespan_context(app), httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url=origin,
-                    headers={"Accept": "application/json, text/event-stream"},
+                    headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
                 ) as client:
                     async def call_tool(name, **arguments):
-                        reply = await client.post("/mcp/" + secret, json={
+                        reply = await client.post("/mcp", json={
                             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                             "params": {"name": name, "arguments": arguments}})
                         return reply.json()["result"]

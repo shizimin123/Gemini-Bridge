@@ -76,17 +76,6 @@
           <button id="desktop-service-stop" class="desktop-btn danger" type="button" hidden data-i18n="desktop.stop">停止</button>
         </div>
 
-        <div class="desktop-auth-row">
-          <label class="desktop-check" title="生成 256 位随机私密 MCP 网址，无需外部浏览器 OAuth 跳转，支持官方 Gemini 桌面客户端直接绑定" data-i18n-title="desktop.compatAuthTitle">
-            <input id="desktop-compat-auth" type="checkbox">
-            <span data-i18n="desktop.compatAuth">兼容客户端授权（私密网址，免浏览器跳转）</span>
-          </label>
-          <button id="desktop-rotate-secret" class="desktop-link-btn" type="button" hidden data-i18n="desktop.rotateSecret">重置密钥</button>
-        </div>
-        <div id="desktop-compat-note" class="desktop-note" hidden data-i18n="desktop.compatNote">
-          已启用 256 位随机私密网址，桌面客户端与网页端均可直接粘贴绑定；请勿外泄该网址，写/删/命令仍需本机审批。
-        </div>
-
         <details id="desktop-advanced" class="desktop-advanced">
           <summary data-i18n="desktop.advanced">高级连接选项（固定域名 / 隧道 Token / 端口）</summary>
           <div class="desktop-adv-grid">

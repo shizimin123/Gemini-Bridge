@@ -256,8 +256,3 @@ export async function restartDesktopService(config) {
   const api = await waitForDesktopApi();
   return api.restart_service(config ?? null);
 }
-
-export async function rotateSecretUrl() {
-  const api = await waitForDesktopApi();
-  return api.rotate_secret_url();
-}

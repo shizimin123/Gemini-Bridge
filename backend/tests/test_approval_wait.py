@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from gemini_bridge.cli import main as cli_main
 from gemini_bridge.control_store import Store
 from gemini_bridge.i18n import save_ui_lang_pref
+from gemini_bridge.owner_auth import OwnerAuth, digest
 from gemini_bridge.permission_engine import Permissions, resolve_approval_wait_seconds
 from gemini_bridge.service import build_app
 
@@ -80,13 +81,18 @@ class ApprovalWaitTests(unittest.IsolatedAsyncioTestCase):
                     encoding="utf-8",
                 )
 
+                origin = "http://127.0.0.1:47645"
+                owner_auth = OwnerAuth(state / "owner.sqlite3", origin, "fixture")
+                with owner_auth.tx() as db:
+                    tok = owner_auth.issue(db, "test-client")
+                expected_cid = owner_auth.connection_id(digest(tok.refresh_token))
                 build_app(
-                    state, 47645, "http://127.0.0.1:47645",
-                    nonce="fixture-nonce", auth_mode="secret-url", approval_wait=2.5,
+                    state, 47645, origin,
+                    nonce="fixture-nonce", approval_wait=2.5,
                 )
                 perms = captured[0]
                 perms.projects.guard = lambda v: Path(v).resolve()
-                cid = next(iter(perms.auth.connections()))
+                cid = expected_cid
                 with perms.store.tx() as db:
                     db.execute(
                         "INSERT OR REPLACE INTO policies VALUES (?,?,?,?)",

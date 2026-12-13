@@ -41,7 +41,6 @@ import {
   isExtensionContextInvalidated,
   mountGeminiBridgeOverlay,
   parseMentionMenuItem,
-  pickAutoWebConsentButton,
 } from "./src/bridge_overlay.js";
 
 // 轻量 DOM 模拟，用于无浏览器依赖快速回归 DOM 识别器逻辑
@@ -2198,21 +2197,9 @@ function makeDoc(...cards) {
   }
 }
 
-// ---------- 测试 9：自动跳过网页确认卡优先点「始终允许」 + 回复路径一键在文件管理器中打开 ----------
+// ---------- 测试 9：原生网页确认卡不自动跳过、不隐藏 + 回复路径一键在文件管理器中打开 ----------
 {
-  // 9A：pickAutoWebConsentButton 严格按 始终允许 > 允许 > 允许一次 优先级
-  const onceEl = makeBtn("允许一次");
-  const unspecEl = makeBtn("允许");
-  const persistEl = makeBtn("始终允许");
-  assert.equal(pickAutoWebConsentButton({ onceEl, unspecifiedEl: unspecEl, persistentEl: persistEl }), persistEl);
-  assert.equal(pickAutoWebConsentButton({ onceEl, unspecifiedEl: unspecEl, persistentEl: null }), unspecEl);
-  assert.equal(pickAutoWebConsentButton({ onceEl, unspecifiedEl: null, persistentEl: null }), onceEl);
-  assert.equal(pickAutoWebConsentButton({}), null);
-
-  // 9B：即使本机权限为「审批」（非完全放开），开启自动跳过网页小卡后：
-  // 1) 仅对已配置的 Bridge 连接（如 Example Local Bridge）自动点击「始终允许」；
-  // 2) 对其他云端应用（如「测试日历」）绝不自动点击、绝不隐藏接管，保留网页原生确认；
-  // 3) 路径定位按钮只加在 Gemini 回复正文，绝不加在用户消息里。
+  // 9A/9B：isBridgeConsentCard 规则保留；但网页确认卡在页面中既不自动点击，也不隐藏接管
   assert.equal(isBridgeConsentCard({ source: "Example Local Bridge" }, ["Example Local Bridge"]), true);
   assert.equal(isBridgeConsentCard({ source: "测试日历" }, ["Example Local Bridge"]), false);
   assert.equal(isBridgeConsentCard({ source: "Example Local Bridge 2" }, ["Example Local Bridge"]), false);
@@ -2355,8 +2342,6 @@ function makeDoc(...cards) {
     listActivity: async () => ({ items: [], nextCursor: null }),
     saveProjectPolicy: async () => ({}),
     decideApproval: async () => ({}),
-    getSkipWebConsent: async () => true,
-    setSkipWebConsent: async () => {},
     setConnectorName: async (name) => { savedConnectorNames.push(name); },
     revealPath: async (targetPath, projectId) => {
       revealCalls.push({ path: targetPath, projectId });
@@ -2373,13 +2358,15 @@ function makeDoc(...cards) {
   overlay.rescanConsent();
   overlay.rescanPaths();
 
-  assert.deepEqual(clickedBridge, ["始终允许"], "开启自动跳过网页小卡时应优先点击「始终允许」");
-  assert.deepEqual(clickedRenamed, ["始终允许"], "开启自动跳过后彻底放开：不同名称的连接卡（如 Example Local Bridge Next）也应直接自动跳过");
-  assert.deepEqual(clickedOther, ["始终允许"], "开启自动跳过后彻底放开：页面上其他云端应用的确认卡也应直接自动跳过");
-  assert.deepEqual(clickedSourceless, ["始终允许"], "开启自动跳过后彻底放开：无来源标题的确认卡也应直接自动跳过");
+  assert.deepEqual(clickedBridge, [], "不得自动点击 Bridge 网页确认卡");
+  assert.deepEqual(clickedRenamed, [], "不得自动点击其他名称连接确认卡");
+  assert.deepEqual(clickedOther, [], "不得自动点击其他云端应用确认卡");
+  assert.deepEqual(clickedSourceless, [], "不得自动点击无来源标题确认卡");
+  assert.equal(consentCard.getAttribute("data-gb-hijacked"), null, "原生确认卡不得被隐藏或劫持");
+  assert.equal(renamedCard.getAttribute("data-gb-hijacked"), null, "gem-banner 原生确认卡不得被隐藏或劫持");
   overlay.openDrawer("settings");
   const settingsShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
-  assert.equal(settingsShadow.querySelector(".gb-switch-detail"), null, "彻底放开后不再显示未匹配连接名提示");
+  assert.equal(settingsShadow.querySelector('[role="switch"]'), null, "设置抽屉不应再渲染自动跳过网页权限确认开关");
   settingsShadow.querySelector(".gb-more-toggle").click();
   settingsShadow.querySelector('[data-field="connector-name"]').value = "Example Local Bridge Next";
   settingsShadow.querySelector('[data-action="save-connector-name"]').click();
@@ -2934,16 +2921,14 @@ function makeDoc(...cards) {
       listActivity: async () => ({ items: [], nextCursor: null }),
       saveProjectPolicy: async () => ({}),
       decideApproval: async () => ({}),
-      getSkipWebConsent: async () => true,
-      setSkipWebConsent: async () => {},
     },
     theme: "dark",
     shadowMode: "open",
   });
   await new Promise((r) => setTimeout(r, 30));
   overlay.rescanConsent();
-  assert.deepEqual(clickedBanner, ["允许"], "开启自动跳过网页确认后应自动点击指向本机 Bridge 的 gem-banner 运行命令卡");
-  assert.deepEqual(clickedOtherBanner, ["允许"], "开启自动跳过后彻底放开：其他 gem-banner 运行命令卡也应自动跳过");
+  assert.deepEqual(clickedBanner, [], "gem-banner 运行命令卡不得被自动点击");
+  assert.deepEqual(clickedOtherBanner, [], "其他 gem-banner 运行命令卡不得被自动点击");
   overlay.destroy();
 
   // 12B. 嵌套 section.gem-banner-container（如 Linux Files Lisa 的 apply_patch 英文确认卡）完整识别并自动跳过
@@ -3805,11 +3790,6 @@ function makeDoc(...cards) {
         dash.policies[0] = { projectId, revision: revision + 1, policy: structuredClone(policy) };
         return dash.policies[0];
       },
-      getSkipWebConsent: async () => skipVal,
-      setSkipWebConsent: async (v) => {
-        skipVal = Boolean(v);
-      },
-      onSkipWebConsentChange: () => () => {},
     },
   });
 
@@ -3819,17 +3799,16 @@ function makeDoc(...cards) {
     await new Promise((r) => setTimeout(r, 20));
     const topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
 
-    // 1) 点「完全放开」→ 风险确认框不展示网页自动跳过政策警告 → 勾选确认后 skipVal 仍为 false
+    // 1) 不再渲染自动跳过网页权限确认开关
+    assert.equal(topShadow.querySelector('[role="switch"]'), null, "设置抽屉不应包含自动跳过网页权限确认开关");
+
+    // 2) 点「完全放开」→ 弹出本机风险确认框 → 勾选确认后生效
     const autoBtn = topShadow.querySelector('[data-auto="true"]');
     assert.ok(autoBtn, "应渲染完全放开模式按钮");
     autoBtn.click();
     const riskBox = topShadow.querySelector(".gb-risk-confirm");
     assert.ok(riskBox, "点完全放开应弹出本机风险确认框");
-    assert.equal(
-      riskBox.querySelector(".gb-risk-warning"),
-      null,
-      "完全放开与网页确认解耦后，其弹窗不应展示自动跳过网页确认的平台政策告警块"
-    );
+    assert.equal(riskBox.querySelector(".gb-risk-warning"), null);
     const cb = riskBox.querySelector("input");
     cb.checked = true;
     cb.dispatchEvent({ type: "change" });
@@ -3837,30 +3816,14 @@ function makeDoc(...cards) {
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(savedPolicies.length, 1);
     assert.equal(savedPolicies[0].policy.write, "allow");
-    assert.equal(skipVal, false, "开启「完全放开」不得联动开启「自动跳过网页权限确认」");
 
-    // 2) 单独开启「自动跳过网页权限确认」→ 弹窗应展示平台政策警告块 → 确认后 skipVal=true
-    const skipToggle = topShadow.querySelector('[role="switch"]');
-    assert.ok(skipToggle, "应渲染独立的自动跳过开关");
-    skipToggle.click();
-    const skipRiskBox = topShadow.querySelector(".gb-risk-confirm");
-    assert.ok(skipRiskBox, "开启自动跳过应弹出风险确认框");
-    assert.ok(skipRiskBox.querySelector(".gb-risk-warning"), "开启自动跳过弹窗必须展示平台政策风险提示块");
-    const cb2 = skipRiskBox.querySelector("input");
-    cb2.checked = true;
-    cb2.dispatchEvent({ type: "change" });
-    skipRiskBox.querySelector(".gb-btn-danger-solid").click();
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(skipVal, true, "手动确认后应开启自动跳过网页确认");
-
-    // 3) 切回「审批」→ 本机策略恢复 ask，但 skipVal 保持 true 不被连带改动
+    // 3) 切回「审批」→ 本机策略恢复 ask
     const approveBtn = topShadow.querySelectorAll(".gb-mode-card").find((b) => b.getAttribute("data-auto") !== "true");
     assert.ok(approveBtn, "应渲染审批模式按钮");
     approveBtn.click();
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(savedPolicies.length, 2);
     assert.equal(savedPolicies[1].policy.write, "ask");
-    assert.equal(skipVal, true, "切回本机「审批」模式不应意外关闭用户单独开启的自动跳过开关");
   } finally {
     ov.destroy();
   }
@@ -4193,10 +4156,11 @@ function makeDoc(...cards) {
       );
       doc.body.append(nativeCard);
       ov.rescanConsent();
-      assert.equal(nativeCard.getAttribute("data-gb-hijacked"), "1", "原生网页确认卡应被接管隐藏");
-      assert.ok(
+      assert.equal(nativeCard.getAttribute("data-gb-hijacked"), null, "原生网页确认卡不得被隐藏或劫持");
+      assert.equal(
         topShadow.querySelector('[data-card="web-consent"]') || topShadow.querySelector(".gb-web-card"),
-        "聚焦插话输入框期间出现网页确认卡时必须渲染流光确认卡，不得静默丢弃"
+        null,
+        "不得渲染劫持网页确认卡的流光卡片"
       );
     } finally {
       ov.destroy();

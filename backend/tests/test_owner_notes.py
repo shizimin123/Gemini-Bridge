@@ -21,7 +21,7 @@ from gemini_bridge.cli import main as cli
 from gemini_bridge.control_store import Problem, Store
 from gemini_bridge.i18n import save_ui_lang_pref
 from gemini_bridge.native_host import dispatch
-from gemini_bridge.owner_auth import OwnerAuth, secret_connection_id
+from gemini_bridge.owner_auth import OwnerAuth, digest
 from gemini_bridge.service import build_app
 
 
@@ -150,14 +150,17 @@ class OwnerNotesTests(unittest.TestCase):
 
     def test_native_dashboard_and_mcp_delivery(self):
         save_ui_lang_pref(self.state, "zh-CN")
-        origin, secret = "https://notes.example", "owner-notes-test"
+        origin = "https://notes.example"
         project = self.state.parent / "demo"
         project.mkdir()
         (self.state / "projects.json").write_text(json.dumps({
             "default": "demo", "projects": {"demo": {"root": str(project), "tasks": {}, "instructions": []}},
         }))
-        app = build_app(self.state, 48765, origin, nonce="fixture", plugins=[],
-                        auth_mode="secret-url", secret_token=secret)
+        owner = OwnerAuth(self.state / "owner.sqlite3", origin, "fixture")
+        with owner.tx() as db:
+            tok = owner.issue(db, "test-client")
+        cid = owner.connection_id(digest(tok.refresh_token))
+        app = build_app(self.state, 48765, origin, nonce="fixture", plugins=[])
 
         def native(op, **fields):
             with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
@@ -165,19 +168,19 @@ class OwnerNotesTests(unittest.TestCase):
             self.assertTrue(reply["ok"], reply)
             return reply["data"]
 
-        policy = dict(connectionId=secret_connection_id(secret), read="allow", write="ask",
+        policy = dict(connectionId=cid, read="allow", write="ask",
                       command="allow", delete="deny", push="deny", power="deny", tasks={}, plugins={})
         native("policy.save", projectId="demo", policy=policy, revision=0)
 
         async def exercise():
             async with app.router.lifespan_context(app), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url=origin,
-                headers={"Accept": "application/json, text/event-stream"},
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
             ) as client:
                 request_ids = count(1)
 
                 async def request(method, **params):
-                    response = await client.post("/mcp/" + secret, json={
+                    response = await client.post("/mcp", json={
                         "jsonrpc": "2.0", "id": next(request_ids), "method": method, "params": params,
                     })
                     return response.json()["result"]

@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 from . import native_host
 from .control_store import Store
 from .i18n import load_ui_lang_pref, resolve_lang, t
-from .owner_auth import OwnerAuth, TICKET, ensure_secret_url_token
+from .owner_auth import OwnerAuth, TICKET
 from .settings import read_json, state_dir, state_lock, write_json
 
 logger = logging.getLogger(__name__)
@@ -222,7 +222,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
     """校验并规范化桌面伴侣服务启动配置。"""
     src = raw if isinstance(raw, dict) else {}
     mode = src.get("mode") if src.get("mode") in ("tunnel", "serve") else "tunnel"
-    auth_mode = src.get("authMode") if src.get("authMode") in ("oauth", "secret-url") else "oauth"
+    auth_mode = "oauth"
     origin = str(src.get("origin") or "").strip()
     tunnel_token = str(src.get("tunnelToken") or "").strip()
     port_raw = src.get("port")
@@ -283,7 +283,7 @@ def log_startup_failure(directory: Path, exc: BaseException) -> None:
 
 
 class ServiceController:
-    """托管后台 MCP 服务（serve/tunnel）与授权模式（oauth/secret-url）的启停控制器。"""
+    """托管后台 MCP 服务（serve/tunnel）与 OAuth 2.1 授权的启停控制器。"""
 
     def __init__(self, directory: Path, initial_config: dict | None = None, *, runner=None):
         self.directory = directory
@@ -619,44 +619,6 @@ class ServiceController:
             return stopped
         return self.start(config)
 
-    @staticmethod
-    def _restore_secret_file(secret_path: Path, had_secret: bool, previous_bytes: bytes | None) -> None:
-        try:
-            if had_secret and previous_bytes is not None:
-                try:
-                    parsed = json.loads(previous_bytes.decode("utf-8"))
-                    write_json(secret_path, parsed)
-                except (ValueError, UnicodeDecodeError):
-                    tmp = secret_path.with_suffix(".tmp")
-                    tmp.write_bytes(previous_bytes)
-                    os.replace(tmp, secret_path)
-            else:
-                secret_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    def rotate_secret(self) -> dict:
-        secret_path = self.directory / "secret_url.json"
-        had_secret = secret_path.is_file()
-        previous_bytes = secret_path.read_bytes() if had_secret else None
-        with self._lock:
-            should_restart = (
-                self._worker is not None
-                and self._worker.is_alive()
-                and self._active_auth == "secret-url"
-            )
-        ensure_secret_url_token(self.directory, rotate=True)
-        if should_restart:
-            try:
-                res = self.restart()
-            except BaseException:
-                self._restore_secret_file(secret_path, had_secret, previous_bytes)
-                raise
-            if not res.get("ok"):
-                self._restore_secret_file(secret_path, had_secret, previous_bytes)
-            return res
-        return {"ok": True, **self.status()}
-
 
 class DesktopBridgeApi:
     """暴露给 pywebview 前端的同进程安全桥接对象。"""
@@ -698,7 +660,7 @@ class DesktopBridgeApi:
             st = self._controller.status()
             origin = st["origin"] or runtime.get("origin") or ""
             mcp_path = st["mcpPath"] or runtime.get("mcpPath") or ("/mcp" if origin else "")
-            auth_mode = runtime.get("authMode") or st["authMode"]
+            auth_mode = "oauth"
             return {
                 "origin": origin,
                 "mcpPath": mcp_path,
@@ -708,7 +670,7 @@ class DesktopBridgeApi:
                 "lifecycle": st["lifecycle"],
                 "prefs": st["prefs"],
                 "canControlService": True,
-                "pendingLinks": count_pending_links(directory) if auth_mode == "oauth" else 0,
+                "pendingLinks": count_pending_links(directory),
                 "alwaysOnTop": self._user_pinned,
                 "skillDir": str(self._skill_dir) if self._skill_dir else "",
                 "startupError": st["error"],
@@ -717,7 +679,7 @@ class DesktopBridgeApi:
             }
         origin = runtime.get("origin") or self._managed_state.get("origin") or ""
         mcp_path = runtime.get("mcpPath") or ("/mcp" if origin else "")
-        auth_mode = runtime.get("authMode") or "oauth"
+        auth_mode = "oauth"
         prefs = load_desktop_prefs(directory)
         return {
             "origin": origin,
@@ -728,7 +690,7 @@ class DesktopBridgeApi:
             "lifecycle": "running" if origin else "stopped",
             "prefs": prefs,
             "canControlService": False,
-            "pendingLinks": count_pending_links(directory) if auth_mode == "oauth" else 0,
+            "pendingLinks": count_pending_links(directory),
             "alwaysOnTop": self._user_pinned,
             "skillDir": str(self._skill_dir) if self._skill_dir else "",
             "startupError": self._managed_state.get("error") or "",
@@ -750,16 +712,6 @@ class DesktopBridgeApi:
         if self._controller is None:
             return {"ok": False, "error": t("desktop.standalone_mode", directory=self.directory)}
         return self._controller.restart(config)
-
-    def rotate_secret_url(self) -> dict:
-        directory = self.directory
-        if self._controller is not None:
-            res = self._controller.rotate_secret()
-            if res.get("ok"):
-                return {"ok": True, "message": t("desktop.secret_rotated", directory=directory), **res}
-            return {"ok": False, **res}
-        ensure_secret_url_token(directory, rotate=True)
-        return {"ok": True, "message": t("desktop.secret_rotated_after_restart", directory=directory)}
 
     def approve_link(self, raw_code: str) -> dict:
         directory = self.directory

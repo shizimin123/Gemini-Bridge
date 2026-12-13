@@ -18,7 +18,6 @@ import {
   pickFolderAndAdd,
   removeWorkspace,
   restartDesktopService,
-  rotateSecretUrl,
   saveProjectPolicy,
   setAlwaysOnTop,
   setLanguage,
@@ -833,7 +832,7 @@ function syncDesktopFormFromInfo(info, force = false) {
   if (state.desktopFormInitialized && state.desktopFormDirty && !force) return;
   state.desktopForm = {
     mode: info.prefs.mode === "serve" ? "serve" : "tunnel",
-    authMode: info.prefs.authMode === "secret-url" ? "secret-url" : "oauth",
+    authMode: "oauth",
     origin: info.prefs.origin || "",
     tunnelToken: info.prefs.tunnelToken || "",
     port: info.prefs.port ? String(info.prefs.port) : "",
@@ -887,9 +886,6 @@ function renderDesktopBar() {
   const lifecycleEl = $("desktop-lifecycle-badge");
   const startBtn = $("desktop-service-start");
   const stopSvcBtn = $("desktop-service-stop");
-  const compatCheck = $("desktop-compat-auth");
-  const rotateBtn = $("desktop-rotate-secret");
-  const compatNote = $("desktop-compat-note");
   const modeTunnelBtn = $("desktop-mode-tunnel");
   const modeServeBtn = $("desktop-mode-serve");
   const endpointEl = $("desktop-endpoint");
@@ -906,11 +902,7 @@ function renderDesktopBar() {
   const quickCopyBtn = $("desktop-quick-copy");
 
   const lifecycle = info?.lifecycle || (state.dashboard?.service?.state === "ready" ? "running" : "stopped");
-  const activeAuth = info?.authMode || state.desktopForm.authMode || "oauth";
   const isRunningOrStarting = lifecycle === "running" || lifecycle === "starting";
-  const isCompatSelected = info?.canControlService
-    ? state.desktopForm.authMode === "secret-url"
-    : activeAuth === "secret-url";
 
   const collapsed = Boolean(state.desktopBarCollapsed);
   bar.dataset.collapsed = String(collapsed);
@@ -931,22 +923,6 @@ function renderDesktopBar() {
   if (modeTunnelBtn && modeServeBtn) {
     modeTunnelBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "tunnel"));
     modeServeBtn.setAttribute("aria-checked", String(state.desktopForm.mode === "serve"));
-  }
-  if (compatCheck) {
-    compatCheck.checked = state.desktopForm.authMode === "secret-url";
-  }
-  if (rotateBtn) {
-    rotateBtn.hidden = !isCompatSelected && activeAuth !== "secret-url";
-    rotateBtn.disabled = state.desktopServiceBusy;
-  }
-  if (compatNote) {
-    compatNote.hidden = !isCompatSelected;
-    if (isCompatSelected) {
-      compatNote.textContent =
-        isRunningOrStarting && activeAuth !== "secret-url"
-          ? t("desktop.compatPendingRestart")
-          : t("desktop.compatNote");
-    }
   }
   const modeTag = info?.mode ? " · " + info.mode : "";
   const lifecycleKey = `desktop.lifecycle.${lifecycle}`;
@@ -1006,9 +982,9 @@ function renderDesktopBar() {
     quickCopyBtn.hidden = !collapsed || !hasValidEndpoint;
   }
   if (pairForm) {
-    pairForm.hidden = isCompatSelected;
+    pairForm.hidden = false;
   }
-  const pendingLinks = !isCompatSelected && activeAuth === "oauth" ? Number(info?.pendingLinks ?? 0) : 0;
+  const pendingLinks = Number(info?.pendingLinks ?? 0);
   if (pendingBadgeEl) {
     pendingBadgeEl.hidden = pendingLinks <= 0;
     pendingBadgeEl.textContent = t("desktop.pendingPairBadge", { count: pendingLinks });
@@ -1320,12 +1296,6 @@ function setupControls() {
     $("desktop-mode-tunnel")?.addEventListener("click", () => selectMode("tunnel"));
     $("desktop-mode-serve")?.addEventListener("click", () => selectMode("serve"));
 
-    $("desktop-compat-auth")?.addEventListener("change", (event) => {
-      state.desktopForm.authMode = event.target.checked ? "secret-url" : "oauth";
-      state.desktopFormDirty = true;
-      renderDesktopBar();
-    });
-
     for (const inputId of ["desktop-origin-input", "desktop-token-input", "desktop-port-input"]) {
       $(inputId)?.addEventListener("input", () => {
         state.desktopFormDirty = true;
@@ -1378,32 +1348,6 @@ function setupControls() {
         }
       } catch (err) {
         showToast(err?.message || t("desktop.stopServiceFailed"), "error");
-      } finally {
-        state.desktopServiceBusy = false;
-        renderDesktopBar();
-      }
-    });
-
-    $("desktop-rotate-secret")?.addEventListener("click", async () => {
-      if (state.desktopServiceBusy) return;
-      if (
-        typeof globalThis.confirm === "function" &&
-        !globalThis.confirm(t("desktop.rotateConfirm"))
-      ) {
-        return;
-      }
-      state.desktopServiceBusy = true;
-      renderDesktopBar();
-      try {
-        const res = await rotateSecretUrl();
-        if (res?.ok) {
-          showToast(res.message || t("desktop.rotateDone"));
-          await refreshAll(true);
-        } else {
-          showToast(res?.error || t("desktop.rotateFailed"), "error");
-        }
-      } catch (err) {
-        showToast(err?.message || t("desktop.rotateFailed"), "error");
       } finally {
         state.desktopServiceBusy = false;
         renderDesktopBar();

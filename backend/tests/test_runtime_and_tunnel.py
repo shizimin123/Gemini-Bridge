@@ -27,7 +27,6 @@ from gemini_bridge import path_reveal
 from gemini_bridge import power_tools
 from gemini_bridge import project_tasks
 from gemini_bridge import window_screenshot
-from gemini_bridge.owner_auth import ensure_secret_url_token
 from gemini_bridge.settings import read_json, write_json
 
 
@@ -419,24 +418,6 @@ class DesktopControllerAndLifecycleTests(unittest.TestCase):
                 self.assertIn(proc, stop_calls)
             finally:
                 ctrl.stop()
-
-    def test_rotate_secret_restores_disk_and_omits_success_message_on_failed_restart(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            original_token = ensure_secret_url_token(state)
-            ctrl = desktop_ui.ServiceController(state)
-            ctrl._active_auth = "secret-url"
-            ctrl._worker = MagicMock()
-            ctrl._worker.is_alive.return_value = True
-            api = desktop_ui.DesktopBridgeApi(state, controller=ctrl)
-
-            with patch.object(ctrl, "restart", return_value={"ok": False, "error": "still stopping"}):
-                res = api.rotate_secret_url()
-
-            self.assertFalse(res["ok"])
-            self.assertEqual(res["error"], "still stopping")
-            self.assertNotIn("message", res)
-            self.assertEqual(read_json(state / "secret_url.json", {})["token"], original_token)
 
     def test_cli_run_watch_thread_exits_when_run_finishes_with_live_external_tunnel(self):
         live_proc = MagicMock()

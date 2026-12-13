@@ -14,6 +14,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 
 from .agent_cli_adapters import approval_notice, prepare_dispatch, reply_session
+from .call_log import log_approval_end, log_approval_start, log_mcp_end, log_mcp_start
 from .control_store import Problem, Store
 from .files import before_publish, path_bindings
 from .i18n import t
@@ -22,7 +23,6 @@ from .permission_scope import Resolver, Scope, current_session, file_stamp, prev
 active_call = contextvars.ContextVar("bridge_authorized_call")
 logger = logging.getLogger(__name__)
 executing_job = contextvars.ContextVar("bridge_executing_job", default=None)
-secret_url_subject = contextvars.ContextVar("bridge_secret_url_subject", default=None)
 _ACTIVE_APPROVAL_STATES = ("pending", "approved", "running")
 _MAX_APPROVAL_WAIT_SECONDS = 45.0
 
@@ -77,7 +77,7 @@ class ProtectedMCP(FastMCP):
 
     async def call_tool(self, name, arguments):
         token = get_access_token()
-        subject = token.subject if token else secret_url_subject.get()
+        subject = token.subject if token else None
         if not subject:
             permissions = getattr(self, "permissions", None)
             directory = permissions.store.directory if permissions is not None else None
@@ -241,23 +241,31 @@ class Permissions:
 
     async def call(self, cid, name, arguments):
         self.identity(cid)
-        arguments = dict(arguments or {})
+        raw_args = dict(arguments or {})
+        arguments = dict(raw_args)
         session_id = arguments.pop("session_id", None)
         legacy_token = arguments.pop("session_token", None)
         session = self.store.check_chat_ticket(cid, session_id if session_id is not None else legacy_token)
         sess_ctx = current_session.set(session)
+        started = time.monotonic()
+        log_mcp_start(cid, name, raw_args, session=session)
         try:
             with self.projects.snapshot(default_project=self._bound_project(session)):
                 try:
-                    return await self._snapshot_call(cid, name, arguments, session=session)
+                    result = await self._snapshot_call(cid, name, arguments, session=session)
+                    log_mcp_end(cid, name, int((time.monotonic() - started) * 1000), result=result)
+                    return result
                 except Exception as exc:
                     notes = self.store.claim_pending_notes(
                         self._session_cid(cid, session), name, session["token"] if session else None
                     )
                     if not notes:
+                        log_mcp_end(cid, name, int((time.monotonic() - started) * 1000), error=exc)
                         raise
                     result = types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=str(exc))])
-                    return self.attach_notes(result, notes)
+                    attached = self.attach_notes(result, notes)
+                    log_mcp_end(cid, name, int((time.monotonic() - started) * 1000), result=attached)
+                    return attached
         finally:
             current_session.reset(sess_ctx)
 
@@ -721,6 +729,8 @@ class Permissions:
 
     async def _snapshot_run_approved(self, row):
         aid, cid, name = row["id"], row["cid"], row["action"]
+        started = time.monotonic()
+        approval_logged = False
         try:
             self.identity(cid)
             args = json.loads(row["args"])
@@ -771,16 +781,24 @@ class Permissions:
                     or scope.impact != row["impact"]
                 ):
                     self.store.finish(db, row, "stale", t("permission.approval_stale", lang=lang))
+                    log_approval_end(aid, cid, name, "stale", int((time.monotonic() - started) * 1000))
                     return
                 db.execute("UPDATE approvals SET status='running' WHERE id=?", (aid,))
             self.identity(cid)
+            started = time.monotonic()
+            approval_logged = True
+            log_approval_start(aid, cid, name, row["project"])
             result = await self.execute(cid, name, args, scope, rev, signature, aid, session=cur_sess)
         except Exception as exc:
             with self.store.tx() as db:
                 state = db.execute("SELECT status FROM approvals WHERE id=?", (aid,)).fetchone()[0]
                 if state in ("running", "approved"):
+                    final_status = "failed" if state == "running" else "stale"
                     self.store.finish(
-                        db, row, "failed" if state == "running" else "stale", str(exc)[:800]
+                        db, row, final_status, str(exc)[:800]
+                    )
+                    log_approval_end(
+                        aid, cid, name, final_status, int((time.monotonic() - started) * 1000), summary=str(exc)
                     )
             return
         state, log = self.describe(result)
@@ -791,6 +809,10 @@ class Permissions:
             status = state if state in ("failed", "interrupted") else "succeeded"
             self.store.finish(
                 db, row, status, f"{summary} · {state_label}", result.model_dump_json(), log
+            )
+        if approval_logged:
+            log_approval_end(
+                aid, cid, name, status, int((time.monotonic() - started) * 1000), summary=f"{summary} · {state_label}"
             )
 
     async def worker(self):
