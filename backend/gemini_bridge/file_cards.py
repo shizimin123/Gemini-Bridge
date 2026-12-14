@@ -54,7 +54,7 @@ class FileCards:
             return
         if name in ("read_file", "read_lines", "list_directory", "apply_patch"):
             paths = [result.get("path")]
-        elif name in ("read_project_files", "write_project_files"):
+        elif name in ("read_project_files", "write_project_files", "file_outline"):
             paths = [item.get("path") for item in result.get("results", []) if item.get("ok") is True]
         elif name == "patch_project_files":
             paths = [item.get("path") for item in result.get("files", [])]
@@ -63,6 +63,17 @@ class FileCards:
                 return
             checkout = Path(result["checkout"])
             paths = [str(checkout / item["path"]) for item in result.get("matches", [])]
+        elif name == "batch_search":
+            if not result.get("checkout"):
+                return
+            checkout = Path(result["checkout"])
+            paths = [
+                str(checkout / match["path"])
+                for item in result.get("results", [])
+                if item.get("ok") is True
+                for match in item.get("matches", [])
+                if isinstance(match, dict) and match.get("path")
+            ]
         else:
             return
 

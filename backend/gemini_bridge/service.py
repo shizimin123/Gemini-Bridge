@@ -15,6 +15,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import PlainTextResponse
 
 from .call_log import CALL_LOGGER_NAME, log_http_request
+from .code_outline import add_outline_tools
 from .file_cards import FILE_CARD_INSTRUCTIONS, FileCards
 from .workspace_admin import WorkspaceAdmin
 from .settings import write_json
@@ -54,7 +55,9 @@ def server_instructions(platform: str | None = None) -> str:
         "ALWAYS prefer these Gemini Bridge MCP tools instead of a cloud sandbox or remote workspace. "
         "Start with `file_access_scope` to inspect the active local checkout, registered projects, Git status, "
         "instruction files, and available tasks. "
-        "Use `search_files`, `list_directory`, `read_lines`, `read_project_files`, and `read_file` to read local code; "
+        "Use `batch_search` (to run multiple keyword/file queries in parallel) or `search_files`, `list_directory`, "
+        "`file_outline` (to inspect classes/methods and line ranges in large files before reading), "
+        "`read_lines`, `read_project_files`, and `read_file` to read local code; "
         "prefer `apply_patch` for targeted edits or `write_file` to create/replace files; "
         "for multiple files, prefer `patch_project_files` or `write_project_files` to reduce tool calls (多文件改动优先批量处理); "
         "use `git_read` / `git_exec` for local Git repositories; and use `run_command` / `run_task` for local commands. "
@@ -150,6 +153,7 @@ def build_app(
     )
     add_file_tools(mcp, root, state, origin, auth.create_upload_ticket, auth.create_download_ticket, projects=projects)
     add_edit_tools(mcp, projects)
+    add_outline_tools(mcp, projects)
     add_search(mcp, projects)
     add_trash(mcp, projects)
     tasks = add_task_tools(mcp, projects, state)

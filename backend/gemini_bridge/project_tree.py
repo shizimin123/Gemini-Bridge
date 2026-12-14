@@ -1,10 +1,14 @@
 import asyncio
+import base64
 import codecs
 import fnmatch
+import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,10 +16,35 @@ from itertools import chain
 from typing import Annotated, Literal
 
 from mcp.types import ToolAnnotations
-from pydantic import Field
+from pydantic import BaseModel, Field
 from pathspec import GitIgnoreSpec
 from .project_registry import git
 from .platform_files import pin_parents, open_read, validate_windows_path
+
+
+def find_rg() -> str | None:
+    """Locate a local ripgrep (`rg`) binary, or return None if unavailable/disabled."""
+    configured = os.environ.get("GEMINI_BRIDGE_RG_BIN")
+    if configured is not None:
+        cleaned = configured.strip()
+        if not cleaned or cleaned.lower() in ("0", "off", "false", "none"):
+            return None
+        resolved = shutil.which(cleaned)
+        if resolved:
+            return resolved
+        candidate = Path(cleaned).expanduser()
+        return str(candidate) if candidate.is_file() else None
+    found = shutil.which("rg")
+    if found:
+        return found
+    if os.name == "nt":
+        for candidate in (
+            Path.home() / ".cache/opencode/bin/rg.exe",
+            Path.home() / ".codefree-o/.cache/bin/rg.exe",
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return None
 
 
 def checked_path(projects, checkout, value):
@@ -130,7 +159,368 @@ def files_under(projects, checkout, folder, ignored=False):
 
 
 REGEX_SEARCH_TIMEOUT = 5.0
+TEXT_RG_TIMEOUT = 15.0
 MAX_REGEX_LINE_CHARS = 32_768
+
+
+class _RgFallback(Exception):
+    """Raised when ripgrep cannot evaluate a query and Python fallback should run."""
+
+
+def _rg_creationflags() -> int:
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _decode_rg_value(obj: dict | None) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    text = obj.get("text")
+    if isinstance(text, str):
+        return text
+    raw_b64 = obj.get("bytes")
+    if isinstance(raw_b64, str):
+        return base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+    return ""
+
+
+def _char_column_from_byte_offset(line_text: str, byte_offset: int) -> int:
+    if byte_offset <= 0:
+        return 1
+    raw = line_text.encode("utf-8", errors="replace")
+    return len(raw[:byte_offset].decode("utf-8", errors="replace")) + 1
+
+
+def _glob_matches(rel: str, filt: str, *, case_sensitive: bool) -> bool:
+    name = rel if case_sensitive else rel.casefold()
+    return fnmatch.fnmatchcase(name, filt) or fnmatch.fnmatchcase(name.rsplit("/", 1)[-1], filt)
+
+
+def _normalize_rg_rel(checkout: Path, folder: Path, raw_rel: str) -> str | None:
+    cleaned = raw_rel.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned or cleaned == ".":
+        return None
+    full = folder / cleaned
+    try:
+        rel = full.relative_to(checkout).as_posix()
+    except ValueError:
+        return None
+    if any(part.casefold() == ".git" for part in Path(rel).parts):
+        return None
+    return rel
+
+
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=0.5)
+    except OSError:
+        pass
+
+
+def _search_name_with_rg(
+    rg_bin: str,
+    projects,
+    checkout: Path,
+    folder: Path,
+    query: str,
+    filt: str,
+    pattern: re.Pattern,
+    case_sensitive: bool,
+    include_ignored: bool,
+    offset: int,
+    limit: int,
+    regex: bool,
+):
+    if not folder.is_dir():
+        raise ValueError("Search scope must be a directory.")
+    cmd = [
+        rg_bin,
+        "--files",
+        "--hidden",
+        "--no-require-git",
+        "--sort",
+        "path",
+        "--glob",
+        "!.git",
+        "--glob",
+        "!.git/**",
+    ]
+    if include_ignored:
+        cmd.append("--no-ignore")
+    cmd.append(".")
+    needle = query if case_sensitive else query.casefold()
+    matches = []
+    wanted = offset + limit + 1
+    seen = 0
+    timed_out = threading.Event()
+    timeout_sec = REGEX_SEARCH_TIMEOUT if regex else TEXT_RG_TIMEOUT
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(folder),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_rg_creationflags(),
+        )
+    except OSError as exc:
+        raise _RgFallback(str(exc)) from exc
+
+    timer = threading.Timer(timeout_sec, lambda: (timed_out.set(), _terminate_proc(proc)))
+    timer.daemon = True
+    timer.start()
+    early_stop = False
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if timed_out.is_set():
+                break
+            rel_text = raw_line.rstrip(b"\r\n").decode("utf-8", errors="surrogateescape")
+            rel = _normalize_rg_rel(checkout, folder, rel_text)
+            if not rel or not _glob_matches(rel, filt, case_sensitive=case_sensitive):
+                continue
+            name = rel if case_sensitive else rel.casefold()
+            if regex:
+                if not pattern.search(rel):
+                    continue
+            elif not (
+                needle in name
+                or fnmatch.fnmatchcase(name, needle)
+                or fnmatch.fnmatchcase(name.rsplit("/", 1)[-1], needle)
+            ):
+                continue
+            try:
+                path = checked_path(projects, checkout, checkout / rel)
+                if not path.is_file():
+                    continue
+            except (OSError, PermissionError):
+                continue
+            if seen >= offset:
+                matches.append({"path": rel})
+                if seen + 1 >= wanted:
+                    early_stop = True
+                    _terminate_proc(proc)
+                    break
+            seen += 1
+        stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+        rc = proc.wait()
+        if timed_out.is_set():
+            if regex:
+                raise ValueError("Regex search timed out; narrow the pattern, under path, or glob.")
+            raise _RgFallback("rg --files timed out")
+        if not early_stop and rc not in (0, 1):
+            raise _RgFallback(stderr_data.decode("utf-8", errors="replace"))
+    finally:
+        timer.cancel()
+        _terminate_proc(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    return {
+        "checkout": str(checkout),
+        "mode": "name",
+        "regex": regex,
+        "group_by_file": False,
+        "matches": matches[:limit],
+        "next_offset": offset + limit if len(matches) > limit else None,
+        "files_skipped_so_far": 0,
+        "includes_untracked": True,
+        "includes_ignored": include_ignored,
+    }
+
+
+def _search_text_with_rg(
+    rg_bin: str,
+    projects,
+    checkout: Path,
+    folder: Path,
+    query: str,
+    filt: str,
+    case_sensitive: bool,
+    include_ignored: bool,
+    offset: int,
+    limit: int,
+    regex: bool,
+    group_by_file: bool,
+):
+    if not folder.is_dir():
+        raise ValueError("Search scope must be a directory.")
+    cmd = [
+        rg_bin,
+        "--json",
+        "--no-messages",
+        "--hidden",
+        "--no-require-git",
+        "--max-filesize",
+        "4M",
+        "--max-columns",
+        str(MAX_REGEX_LINE_CHARS),
+        "--max-columns-preview",
+        "--sort",
+        "path",
+        "--glob",
+        "!.git",
+        "--glob",
+        "!.git/**",
+    ]
+    if include_ignored:
+        cmd.append("--no-ignore")
+    cmd.append("--case-sensitive" if case_sensitive else "-i")
+    if not regex:
+        cmd.append("-F")
+    cmd.extend(["--", query, "."])
+
+    wanted = offset + limit + 1
+    matches = []
+    seen = 0
+    skipped = 0
+    checked_cache: dict[str, bool] = {}
+    current_group = None
+    timed_out = threading.Event()
+    timeout_sec = REGEX_SEARCH_TIMEOUT if regex else TEXT_RG_TIMEOUT
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(folder),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_rg_creationflags(),
+        )
+    except OSError as exc:
+        raise _RgFallback(str(exc)) from exc
+
+    timer = threading.Timer(timeout_sec, lambda: (timed_out.set(), _terminate_proc(proc)))
+    timer.daemon = True
+    timer.start()
+    early_stop = False
+
+    def flush_current_group() -> bool:
+        nonlocal current_group, seen
+        if current_group is None:
+            return False
+        if seen >= offset:
+            matches.append(current_group)
+            if len(matches) >= wanted:
+                current_group = None
+                return True
+        seen += 1
+        current_group = None
+        return False
+
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if timed_out.is_set():
+                break
+            try:
+                event = json.loads(raw_line)
+            except ValueError:
+                continue
+            if event.get("type") != "match":
+                continue
+            data = event.get("data") or {}
+            raw_rel = _decode_rg_value(data.get("path"))
+            rel = _normalize_rg_rel(checkout, folder, raw_rel)
+            if not rel or not _glob_matches(rel, filt, case_sensitive=case_sensitive):
+                continue
+
+            allowed = checked_cache.get(rel)
+            if allowed is None:
+                try:
+                    path = checked_path(projects, checkout, checkout / rel)
+                    allowed = path.is_file()
+                except (OSError, PermissionError):
+                    allowed = False
+                checked_cache[rel] = allowed
+            if not allowed:
+                continue
+
+            submatches = data.get("submatches") or []
+            if not submatches:
+                if regex:
+                    skipped += 1
+                continue
+            line_text = _decode_rg_value(data.get("lines")).rstrip("\r\n")
+            if regex and len(line_text) > MAX_REGEX_LINE_CHARS:
+                skipped += 1
+                continue
+
+            line_no = int(data.get("line_number") or 1)
+            byte_start = int(submatches[0].get("start") or 0)
+            col = _char_column_from_byte_offset(line_text, byte_start)
+            left = max(0, (col - 1) - 70)
+            excerpt = line_text[left:left + 220]
+
+            if group_by_file:
+                if current_group is not None and current_group["path"] != rel:
+                    if flush_current_group():
+                        early_stop = True
+                        _terminate_proc(proc)
+                        break
+                if current_group is None:
+                    current_group = {
+                        "path": rel,
+                        "match_count": 1,
+                        "first_line": line_no,
+                        "first_column": col,
+                        "excerpt": excerpt,
+                    }
+                else:
+                    current_group["match_count"] += 1
+            else:
+                if seen >= offset:
+                    matches.append({"path": rel, "line": line_no, "column": col, "excerpt": excerpt})
+                    if len(matches) >= wanted:
+                        early_stop = True
+                        _terminate_proc(proc)
+                        break
+                seen += 1
+
+        if not early_stop and group_by_file and current_group is not None:
+            flush_current_group()
+
+        stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+        rc = proc.wait()
+        if timed_out.is_set():
+            if regex:
+                raise ValueError("Regex search timed out; narrow the pattern, under path, or glob.")
+            raise _RgFallback("rg timed out")
+        if not early_stop and rc not in (0, 1):
+            raise _RgFallback(stderr_data.decode("utf-8", errors="replace"))
+    finally:
+        timer.cancel()
+        _terminate_proc(proc)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    return {
+        "checkout": str(checkout),
+        "mode": "text",
+        "regex": regex,
+        "group_by_file": group_by_file,
+        "matches": matches[:limit],
+        "next_offset": offset + limit if len(matches) > limit else None,
+        "files_skipped_so_far": skipped,
+        "includes_untracked": True,
+        "includes_ignored": include_ignored,
+    }
 
 
 def _read_quantifier(pattern: str, idx: int) -> tuple[bool, int]:
@@ -265,6 +655,23 @@ def search(projects, project, worktree, mode, query, under, glob, case_sensitive
     needle = query if case_sensitive else query.casefold()
     filt = glob if case_sensitive else glob.casefold()
     pattern = _compile_search_pattern(query, regex=regex, case_sensitive=case_sensitive)
+
+    rg_bin = find_rg()
+    if rg_bin:
+        try:
+            if mode == "text":
+                return _search_text_with_rg(
+                    rg_bin, projects, checkout, folder, query, filt,
+                    case_sensitive, include_ignored, offset, limit, regex, group_by_file,
+                )
+            if mode == "name":
+                return _search_name_with_rg(
+                    rg_bin, projects, checkout, folder, query, filt, pattern,
+                    case_sensitive, include_ignored, offset, limit, regex,
+                )
+        except _RgFallback:
+            pass
+
     deadline = time.monotonic() + REGEX_SEARCH_TIMEOUT if regex else None
     skipped = 0
 
@@ -359,6 +766,19 @@ def search(projects, project, worktree, mode, query, under, glob, case_sensitive
             "includes_untracked": True, "includes_ignored": include_ignored}
 
 
+class SearchQuery(BaseModel, extra="forbid"):
+    query: Annotated[str, Field(min_length=1, max_length=512)]
+    mode: Literal["name", "text"] = "text"
+    under: str = "."
+    glob: str = "*"
+    case_sensitive: bool = False
+    include_ignored: bool = False
+    regex: bool = False
+    group_by_file: bool = True
+    offset: Annotated[int, Field(ge=0)] = 0
+    limit: Annotated[int, Field(ge=1, le=60)] = 20
+
+
 def add_search(mcp, projects):
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def search_files(query: Annotated[str, Field(min_length=1, max_length=512)],
@@ -372,3 +792,50 @@ def add_search(mcp, projects):
             search, projects, project, worktree, mode, query, under, glob,
             case_sensitive, include_ignored, offset, limit, regex, group_by_file,
         )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def batch_search(
+        queries: Annotated[list[SearchQuery], Field(min_length=1, max_length=8)],
+        project: str | None = None,
+        worktree: str | None = None,
+    ) -> dict:
+        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under, glob, regex, case_sensitive, group_by_file, and limit. Returns per-query matches without failing the whole batch on one invalid pattern."""
+        _, _, checkout = projects.select(project, worktree)
+
+        async def run_one(item: SearchQuery) -> dict:
+            try:
+                res = await asyncio.to_thread(
+                    search,
+                    projects,
+                    project,
+                    worktree,
+                    item.mode,
+                    item.query,
+                    item.under,
+                    item.glob,
+                    item.case_sensitive,
+                    item.include_ignored,
+                    item.offset,
+                    item.limit,
+                    item.regex,
+                    item.group_by_file,
+                )
+                return {
+                    "ok": True,
+                    "query": item.query,
+                    "mode": item.mode,
+                    "under": item.under,
+                    "matches": res["matches"],
+                    "next_offset": res["next_offset"],
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "query": item.query,
+                    "mode": item.mode,
+                    "under": item.under,
+                    "error": str(exc),
+                }
+
+        results = list(await asyncio.gather(*(run_one(item) for item in queries)))
+        return {"checkout": str(checkout), "results": results}

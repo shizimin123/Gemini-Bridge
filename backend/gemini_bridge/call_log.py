@@ -20,7 +20,9 @@ TOOL_ACTION_LABELS = {
     "read_image": "查看项目图片",
     "read_lines": "按行读取代码",
     "read_project_files": "批量读取项目文件",
+    "file_outline": "查看代码大纲",
     "search_files": "搜索文件与代码",
+    "batch_search": "批量搜索文件与代码",
     "write_file": "写入文件",
     "write_project_files": "批量写入项目文件",
     "apply_patch": "局部修改文件（补丁）",
@@ -283,6 +285,18 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
         dry = " [dry_run]" if args.get("dry_run") else ""
         return f"{len(items)} 个文件 ({preview}){dry}" if preview else f"{len(items)} 个文件{dry}"
 
+    if name == "file_outline":
+        paths = args.get("paths") if isinstance(args.get("paths"), list) else []
+        names = [_path_basename(p) for p in paths if isinstance(p, str) and p]
+        preview = ", ".join(names[:3]) + ("..." if len(names) > 3 else "")
+        return f"{len(paths)} 个文件 ({preview})" if preview else f"{len(paths)} 个文件"
+
+    if name == "batch_search":
+        queries = args.get("queries") if isinstance(args.get("queries"), list) else []
+        terms = [f'"{_truncate_str(_compact_text(str(q.get("query", ""))), 24)}"' for q in queries[:3] if isinstance(q, dict)]
+        preview = ", ".join(terms) + ("..." if len(queries) > 3 else "")
+        return f"{len(queries)} 个查询 ({preview})" if preview else f"{len(queries)} 个查询"
+
     if name == "search_files":
         query = _truncate_str(_compact_text(str(args.get("query", ""))), 60)
         under = _display_path(args.get("under", "."), short_path=short_path)
@@ -378,6 +392,18 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
         chars = len(data["content"]) if isinstance(data.get("content"), str) else 0
         more = ", 未完" if data.get("next_offset") is not None else ""
         return f"读取 {chars} 字符{more}"
+
+    if tool_name == "file_outline" and "results" in data:
+        results = data.get("results") if isinstance(data.get("results"), list) else []
+        ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
+        sym_total = sum(len(r.get("symbols") or []) for r in ok_items)
+        return f"成功 {len(ok_items)}/{len(results)} 个文件，共 {sym_total} 个符号"
+
+    if tool_name == "batch_search" and "results" in data:
+        results = data.get("results") if isinstance(data.get("results"), list) else []
+        ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
+        hit_total = sum(len(r.get("matches") or []) for r in ok_items)
+        return f"成功 {len(ok_items)}/{len(results)} 个查询，共命中 {hit_total} 处"
 
     if tool_name == "search_files" and "matches" in data:
         matches = data.get("matches") if isinstance(data.get("matches"), list) else []

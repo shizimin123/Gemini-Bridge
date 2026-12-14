@@ -20,8 +20,10 @@ PROJECT_TOOLS = {
     "file_access_scope",
     "read_lines",
     "read_project_files",
+    "file_outline",
     "apply_patch",
     "search_files",
+    "batch_search",
     "inspect_audio",
     "delete_file",
     "run_task",
@@ -349,6 +351,10 @@ class Resolver:
                 paths = batch_paths(self.projects, checkout, (item["path"] for item in a["files"]))
             elif action == "read_project_files":
                 paths = [self.projects.path(checkout, item["path"]) for item in a["files"]]
+            elif action == "file_outline":
+                paths = [self.projects.path(checkout, p) for p in a["paths"]]
+            elif action == "batch_search":
+                paths = [self.projects.path(checkout, item.get("under", ".")) for item in a["queries"]]
             else:
                 paths = [self.projects.path(checkout, a.get("path", a.get("under", ".")))]
             if action == "run_task":
