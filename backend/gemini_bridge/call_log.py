@@ -346,7 +346,15 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
     if name in ("approval_status", "cancel_approval"):
         return f"id={args.get('id', '')}"
 
-    if name in ("command_status", "stop_command"):
+    if name == "command_status":
+        parts = [f"job={args.get('job_id', '')}"]
+        if args.get("mode") and args.get("mode") != "tail":
+            parts.append(f"mode={args['mode']}")
+        if args.get("filter_pattern"):
+            parts.append(f'filter="{_truncate_str(_compact_text(str(args["filter_pattern"])), 40)}"')
+        return " ".join(parts)
+
+    if name == "stop_command":
         return f"job={args.get('job_id', '')}"
 
     return _format_kv_args(args, short_path=short_path)

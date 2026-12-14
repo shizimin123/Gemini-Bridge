@@ -4,10 +4,16 @@ import json
 import os
 import subprocess
 import shutil
+import stat
 from pathlib import Path
 
 from .files import build_path_guard
-from .platform_files import validate_windows_path
+from .platform_files import open_read, validate_windows_path
+
+
+AUTO_INSTRUCTION_NAMES = ("AGENTS.md", "AGENT.md")
+INSTRUCTION_FILE_MAX_BYTES = 8 * 1024
+INSTRUCTION_TOTAL_MAX_BYTES = 12 * 1024
 
 
 def find_git() -> str | None:
@@ -124,6 +130,123 @@ class Projects:
             raise PermissionError("Path must stay in the selected checkout, outside .git.")
         return p
 
+    @staticmethod
+    def _is_ordinary_non_symlink(path: Path, *, directory: bool = False) -> bool:
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            return False
+        if os.name == "nt" and getattr(info, "st_file_attributes", 0) & 0x400:
+            return False
+        return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+
+    @staticmethod
+    def _read_instruction_file(checkout: Path, path: Path, max_bytes: int) -> tuple[dict, int] | None:
+        try:
+            fd = open_read(path)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return None
+                raw = stream.read(max_bytes + 1)
+        except (OSError, PermissionError, ValueError):
+            return None
+        if b"\x00" in raw:
+            return None
+        truncated = len(raw) > max_bytes
+        payload = raw[:max_bytes]
+        text = payload.decode("utf-8", errors="replace").removeprefix("\ufeff")
+        return {
+            "path": path.relative_to(checkout).as_posix(),
+            "text": text,
+            "truncated": truncated,
+        }, len(payload)
+
+    def _discover_instructions(self, checkout: Path, configured: list[str]) -> tuple[list[Path], list[dict]]:
+        paths: list[Path] = []
+        seen: set[str] = set()
+
+        def add_path(candidate: Path) -> None:
+            key = str(candidate).casefold() if os.name == "nt" else str(candidate)
+            if key not in seen:
+                seen.add(key)
+                paths.append(candidate)
+
+        for raw in configured:
+            add_path(self.path(checkout, raw))
+
+        for name in AUTO_INSTRUCTION_NAMES:
+            raw_path = checkout / name
+            if not self._is_ordinary_non_symlink(raw_path, directory=False):
+                continue
+            try:
+                verified = self.path(checkout, name)
+            except (OSError, PermissionError, ValueError):
+                continue
+            if self._is_ordinary_non_symlink(verified, directory=False):
+                add_path(verified)
+
+        contents: list[dict] = []
+        remaining = INSTRUCTION_TOTAL_MAX_BYTES
+        for item_path in paths:
+            if not self._is_ordinary_non_symlink(item_path, directory=False):
+                continue
+            if remaining <= 0:
+                contents.append({
+                    "path": item_path.relative_to(checkout).as_posix(),
+                    "text": "",
+                    "truncated": True,
+                })
+                continue
+            cap = min(INSTRUCTION_FILE_MAX_BYTES, remaining)
+            read_result = self._read_instruction_file(checkout, item_path, cap)
+            if read_result is None:
+                continue
+            entry, used_bytes = read_result
+            contents.append(entry)
+            remaining -= used_bytes
+        return paths, contents
+
+    def _discover_subrepos(self, checkout: Path, limit: int = 32) -> list[dict]:
+        if (checkout / ".git").exists() or not find_git():
+            return []
+        try:
+            with os.scandir(checkout) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return []
+        subrepos: list[dict] = []
+        for entry in entries:
+            if entry.name.casefold() == ".git":
+                continue
+            child_raw = Path(entry.path)
+            if not self._is_ordinary_non_symlink(child_raw, directory=True):
+                continue
+            git_marker = child_raw / ".git"
+            try:
+                marker_info = git_marker.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(marker_info.st_mode):
+                continue
+            if os.name == "nt" and getattr(marker_info, "st_file_attributes", 0) & 0x400:
+                continue
+            try:
+                child = self.path(checkout, entry.name)
+            except (OSError, PermissionError, ValueError):
+                continue
+            try:
+                branch = git(child, "branch", "--show-current").decode("utf-8", errors="replace").strip()
+                if not branch:
+                    branch = "(detached)"
+            except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                branch = "(unknown)"
+            subrepos.append({"path": entry.name, "branch": branch})
+            if len(subrepos) >= limit:
+                break
+        return subrepos
+
     def describe(self, project=None, worktree=None):
         name, spec, path = self.select(project, worktree)
         if (path / ".git").exists() and find_git():
@@ -134,12 +257,16 @@ class Projects:
             trees = self.checkouts(self.guard(spec["root"]))
         else:
             head, branch, changes, trees = None, None, [], {}
+        instruction_paths, instruction_contents = self._discover_instructions(path, spec["instructions"])
+        subrepos = self._discover_subrepos(path)
         return {"project": name, "registered_projects": list(self.config["projects"]),
                 "checkout": str(path), "default_checkout": spec["root"], "branch": branch, "head": head,
                 "changes": changes[:80], "change_count": len(changes),
+                "subrepos": subrepos,
                 "worktrees": [{"path": str(p), "branch": b} for p, b in list(trees.items())[:64]],
                 "worktree_count": len(trees),
-                "instructions": [str(self.path(path, p)) for p in spec["instructions"]],
+                "instructions": [str(p) for p in instruction_paths],
+                "instruction_contents": instruction_contents,
                 "tasks": {k: {"timeout_seconds": v["timeout"]} for k, v in spec["tasks"].items()},
                 "path_rule": "read_lines/apply_patch use this checkout for relative paths. "
                              "Pass the same explicit worktree to each project tool; selection is not shared."}

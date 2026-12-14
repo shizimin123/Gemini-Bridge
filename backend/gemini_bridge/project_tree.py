@@ -694,23 +694,204 @@ def _compile_search_pattern(query: str, *, regex: bool, case_sensitive: bool) ->
         raise ValueError(f"Invalid regular expression: {exc}") from exc
 
 
+def _line_context(lines: list[str], line_no: int, context_lines: int) -> tuple[list[str], list[str]]:
+    if context_lines <= 0:
+        return [], []
+    idx = line_no - 1
+    lo = max(0, idx - context_lines)
+    hi = min(len(lines), idx + 1 + context_lines)
+    before = [ln.rstrip("\r\n")[:220] for ln in lines[lo:idx]]
+    after = [ln.rstrip("\r\n")[:220] for ln in lines[idx + 1:hi]]
+    return before, after
+
+
+def _attach_context_lines(checkout: Path, matches: list[dict], context_lines: int) -> None:
+    if context_lines <= 0 or not matches:
+        return
+    file_lines_cache: dict[str, list[str] | None] = {}
+    for hit in matches:
+        rel = hit.get("path")
+        line_no = hit.get("line")
+        if not rel or not isinstance(line_no, int):
+            continue
+        if rel not in file_lines_cache:
+            lines: list[str] | None = None
+            try:
+                with regular_at(checkout, checkout / rel) as (stream, _):
+                    if os.fstat(stream.fileno()).st_size <= 4 * 1024 * 1024:
+                        data = stream.read(4 * 1024 * 1024 + 1)
+                        if len(data) <= 4 * 1024 * 1024 and b"\x00" not in data:
+                            lines = data.decode("utf-8", errors="replace").splitlines()
+            except (OSError, PermissionError, ValueError, UnicodeDecodeError):
+                lines = None
+            file_lines_cache[rel] = lines
+        lines = file_lines_cache[rel]
+        if lines is not None and 1 <= line_no <= len(lines):
+            before, after = _line_context(lines, line_no, context_lines)
+        else:
+            before, after = [], []
+        hit["before"] = before
+        hit["after"] = after
+
+
+def _search_single_file(
+    checkout: Path,
+    target: Path,
+    mode: str,
+    needle: str,
+    filt: str,
+    pattern: re.Pattern,
+    case_sensitive: bool,
+    include_ignored: bool,
+    offset: int,
+    limit: int,
+    regex: bool,
+    group_by_file: bool,
+    context_lines: int,
+    check_deadline,
+) -> dict:
+    rel_path = target.relative_to(checkout)
+    if any(part.casefold() == ".git" for part in rel_path.parts):
+        raise PermissionError("Git metadata is not searchable.")
+    rel = rel_path.as_posix()
+    skipped = 0
+    matches = []
+
+    if _glob_matches(rel, filt, case_sensitive=case_sensitive):
+        if mode == "name":
+            name = rel if case_sensitive else rel.casefold()
+            matched = bool(pattern.search(rel)) if regex else (
+                needle in name
+                or fnmatch.fnmatchcase(name, needle)
+                or fnmatch.fnmatchcase(name.rsplit("/", 1)[-1], needle)
+            )
+            if matched and offset == 0:
+                matches.append({"path": rel})
+        else:
+            try:
+                with regular_at(checkout, target) as (stream, _):
+                    if os.fstat(stream.fileno()).st_size > 4 * 1024 * 1024:
+                        skipped += 1
+                    else:
+                        head = stream.read(8192)
+                        if b"\x00" in head:
+                            skipped += 1
+                        else:
+                            data = head + stream.read(4 * 1024 * 1024 + 1 - len(head))
+                            if len(data) > 4 * 1024 * 1024:
+                                skipped += 1
+                            else:
+                                lines = data.decode("utf-8").splitlines()
+                                long_line_skipped = False
+                                if group_by_file:
+                                    count = 0
+                                    first_hit = None
+                                    for line_no, line in enumerate(lines, 1):
+                                        if line_no & 511 == 0:
+                                            check_deadline()
+                                        if regex and len(line) > MAX_REGEX_LINE_CHARS:
+                                            long_line_skipped = True
+                                            continue
+                                        if hit := pattern.search(line):
+                                            count += 1
+                                            if first_hit is None:
+                                                left = max(0, hit.start() - 70)
+                                                first_hit = (line_no, hit.start() + 1, line[left:left + 220])
+                                    if long_line_skipped:
+                                        skipped += 1
+                                    if count and offset == 0:
+                                        matches.append({
+                                            "path": rel,
+                                            "match_count": count,
+                                            "first_line": first_hit[0],
+                                            "first_column": first_hit[1],
+                                            "excerpt": first_hit[2],
+                                        })
+                                else:
+                                    seen = 0
+                                    for line_no, line in enumerate(lines, 1):
+                                        if line_no & 511 == 0:
+                                            check_deadline()
+                                        if regex and len(line) > MAX_REGEX_LINE_CHARS:
+                                            long_line_skipped = True
+                                            continue
+                                        if hit := pattern.search(line):
+                                            if seen >= offset:
+                                                left = max(0, hit.start() - 70)
+                                                item = {
+                                                    "path": rel,
+                                                    "line": line_no,
+                                                    "column": hit.start() + 1,
+                                                    "excerpt": line[left:left + 220],
+                                                }
+                                                if context_lines > 0 and len(matches) < limit:
+                                                    before, after = _line_context(lines, line_no, context_lines)
+                                                    item["before"] = before
+                                                    item["after"] = after
+                                                matches.append(item)
+                                                if len(matches) > limit:
+                                                    break
+                                            seen += 1
+                                    if long_line_skipped:
+                                        skipped += 1
+            except (OSError, UnicodeDecodeError):
+                skipped += 1
+
+    return {
+        "checkout": str(checkout),
+        "mode": mode,
+        "regex": regex,
+        "group_by_file": group_by_file,
+        "matches": matches[:limit],
+        "next_offset": offset + limit if len(matches) > limit else None,
+        "files_skipped_so_far": skipped,
+        "includes_untracked": True,
+        "includes_ignored": include_ignored,
+    }
+
+
 def search(projects, project, worktree, mode, query, under, glob, case_sensitive, include_ignored, offset, limit,
-           regex=False, group_by_file=False, *, timeout_seconds: float | None = None):
+           regex=False, group_by_file=False, context_lines: int = 0, *, timeout_seconds: float | None = None):
     _, _, checkout = projects.select(project, worktree)
     folder = checked_path(projects, checkout, under)
     needle = query if case_sensitive else query.casefold()
     filt = glob if case_sensitive else glob.casefold()
     pattern = _compile_search_pattern(query, regex=regex, case_sensitive=case_sensitive)
 
+    effective_timeout = (
+        timeout_seconds
+        if timeout_seconds is not None
+        else (REGEX_SEARCH_TIMEOUT if regex else TEXT_RG_TIMEOUT)
+    )
+    deadline = time.monotonic() + effective_timeout
+
+    def check_deadline():
+        if time.monotonic() > deadline:
+            if regex:
+                raise ValueError("Regex search timed out; narrow the pattern, under path, or glob.")
+            raise ValueError("Search timed out; narrow the under path, glob, or query.")
+
+    if folder.is_file():
+        return _search_single_file(
+            checkout, folder, mode, needle, filt, pattern,
+            case_sensitive, include_ignored, offset, limit, regex, group_by_file,
+            context_lines, check_deadline,
+        )
+    if not folder.is_dir():
+        raise ValueError("Search scope must be an existing file or directory.")
+
     rg_bin = find_rg()
     if rg_bin:
         try:
             if mode == "text":
-                return _search_text_with_rg(
+                res = _search_text_with_rg(
                     rg_bin, projects, checkout, folder, query, filt,
                     case_sensitive, include_ignored, offset, limit, regex, group_by_file,
                     timeout_seconds=timeout_seconds,
                 )
+                if not group_by_file and context_lines > 0:
+                    _attach_context_lines(checkout, res["matches"], context_lines)
+                return res
             if mode == "name":
                 return _search_name_with_rg(
                     rg_bin, projects, checkout, folder, query, filt, pattern,
@@ -720,19 +901,7 @@ def search(projects, project, worktree, mode, query, under, glob, case_sensitive
         except _RgFallback:
             pass
 
-    effective_timeout = (
-        timeout_seconds
-        if timeout_seconds is not None
-        else (REGEX_SEARCH_TIMEOUT if regex else TEXT_RG_TIMEOUT)
-    )
-    deadline = time.monotonic() + effective_timeout
     skipped = 0
-
-    def check_deadline():
-        if time.monotonic() > deadline:
-            if regex:
-                raise ValueError("Regex search timed out; narrow the pattern, under path, or glob.")
-            raise ValueError("Search timed out; narrow the under path, glob, or query.")
 
     def hits():
         nonlocal skipped
@@ -815,8 +984,11 @@ def search(projects, project, worktree, mode, query, under, glob, case_sensitive
             matches.append(hit)
             if len(matches) > limit:
                 break
+    page = matches[:limit]
+    if mode == "text" and not group_by_file and context_lines > 0:
+        _attach_context_lines(checkout, page, context_lines)
     return {"checkout": str(checkout), "mode": mode, "regex": regex, "group_by_file": group_by_file,
-            "matches": matches[:limit],
+            "matches": page,
             "next_offset": offset + limit if len(matches) > limit else None, "files_skipped_so_far": skipped,
             "includes_untracked": True, "includes_ignored": include_ignored}
 
@@ -830,6 +1002,7 @@ class SearchQuery(BaseModel, extra="forbid"):
     include_ignored: bool = False
     regex: bool = False
     group_by_file: bool = True
+    context_lines: Annotated[int, Field(ge=0, le=5)] = 0
     offset: Annotated[int, Field(ge=0)] = 0
     limit: Annotated[int, Field(ge=1, le=60)] = 20
 
@@ -841,11 +1014,12 @@ def add_search(mcp, projects):
                            case_sensitive: bool = False, include_ignored: bool = False,
                            offset: Annotated[int, Field(ge=0)] = 0, limit: Annotated[int, Field(ge=1, le=120)] = 40,
                            project: str | None = None, worktree: str | None = None,
-                           regex: bool = False, group_by_file: bool = False) -> dict:
-        """Search files or code text in a local project checkout including untracked files (在本机项目/本地代码里按文件名或关键词搜索，优先于云端工作区). Name mode matches substring, glob, or regex (when regex=true); text mode finds literal or regex UTF-8 lines up to 4 MiB/file. Set group_by_file=true in text mode to aggregate one summary per matching file (path, match_count, first_line, first_column, excerpt). Filter by under/glob. Without Git or outside a repository, walks the project using local .gitignore rules. Set include_ignored=true to also scan ignored outputs. Never follows symlinks."""
+                           regex: bool = False, group_by_file: bool = False,
+                           context_lines: Annotated[int, Field(ge=0, le=5)] = 0) -> dict:
+        """Search files or code text in a local project checkout including untracked files (在本机项目/本地代码里按文件名或关键词搜索，优先于云端工作区). `under` accepts a directory or a single file path. Name mode matches substring, glob, or regex (when regex=true); text mode finds literal or regex UTF-8 lines up to 4 MiB/file. Set group_by_file=true in text mode to aggregate one summary per matching file, or set context_lines (0–5) with group_by_file=false to include surrounding lines. Filter by under/glob. Without Git or outside a repository, walks the project using local .gitignore rules. Set include_ignored=true to also scan ignored outputs. Never follows symlinks."""
         return await asyncio.to_thread(
             search, projects, project, worktree, mode, query, under, glob,
-            case_sensitive, include_ignored, offset, limit, regex, group_by_file,
+            case_sensitive, include_ignored, offset, limit, regex, group_by_file, context_lines,
         )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
@@ -854,7 +1028,7 @@ def add_search(mcp, projects):
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict:
-        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under, glob, regex, case_sensitive, group_by_file, and limit. Returns per-query matches without failing the whole batch on one invalid pattern."""
+        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–5), and limit. Returns per-query matches without failing the whole batch on one invalid pattern."""
         _, _, checkout = projects.select(project, worktree)
         sem = asyncio.Semaphore(4)
 
@@ -876,6 +1050,7 @@ def add_search(mcp, projects):
                         item.limit,
                         item.regex,
                         item.group_by_file,
+                        item.context_lines,
                         timeout_seconds=BATCH_QUERY_TIMEOUT,
                     )
                     return {

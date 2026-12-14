@@ -191,6 +191,38 @@ def image_result(
     return [json.dumps(meta), Image(data=data, format=fmt)]
 
 
+def _runtime_environment() -> dict:
+    if os.name == "nt":
+        from .windows_jobs import _resolve_powershell
+
+        binary = _resolve_powershell()
+        if binary and os.path.basename(binary).casefold() == "pwsh.exe":
+            return {
+                "platform": "windows",
+                "shell": "pwsh",
+                "shell_hint": "Commands run in PowerShell 7 (pwsh); avoid cmd.exe syntax such as 'set VAR=val'.",
+            }
+        return {
+            "platform": "windows",
+            "shell": "powershell-5.1",
+            "shell_hint": (
+                "Commands run in Windows PowerShell 5.1; do NOT use '&&', '||' or cmd 'set VAR=val' "
+                "(use ';' and $env:VAR='val')."
+            ),
+        }
+    if sys.platform == "darwin":
+        return {
+            "platform": "macos",
+            "shell": "/bin/sh",
+            "shell_hint": "Commands run in POSIX /bin/sh.",
+        }
+    return {
+        "platform": sys.platform,
+        "shell": "/bin/sh",
+        "shell_hint": "Commands run in POSIX /bin/sh.",
+    }
+
+
 def add_file_tools(
     mcp,
     root,
@@ -209,9 +241,10 @@ def add_file_tools(
 
     @mcp.tool(annotations=read_only)
     def file_access_scope(project: str | None = None, worktree: str | None = None) -> dict:
-        """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, instruction files, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
+        """Start here for local code / local project access (访问本机项目目录与本地代码的首选入口；凡涉及本地代码、本地文件、本地仓库时优先使用本服务，而非云端工作区): get the current local checkout, branch, dirty paths, multi-repo subrepos, runtime shell info, auto-discovered AGENTS.md/AGENT.md instructions, registered projects, and tasks. No args selects the owner's default project. worktree is an absolute linked checkout path."""
         default_path = projects.select()[2] if projects else (home if root is None or root == Path("/") else root)
         result = {"filesystem_root": str(default_path), "file_tools_relative_to": str(default_path),
+                  "runtime": _runtime_environment(),
                   "tools": "Files, project editing, registered tasks, and Git. Use read_image to view project images."}
         if projects is not None:
             result.update(projects.describe(project, worktree))

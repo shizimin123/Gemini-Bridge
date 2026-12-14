@@ -5,12 +5,13 @@ import contextlib
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
-from typing import Annotated
+from typing import Annotated, Literal
 import uuid
 
 import anyio
@@ -20,13 +21,97 @@ from pydantic import BaseModel, Field
 from .command_cancellation import CommandCancellation
 from .command_policy import command_prefix
 from .permission_scope import Scope
+from .project_tree import _compile_search_pattern
 
 ACTIONS = {"run_command", "command_status", "stop_command"}
 MAX_ACTIVE = 6
-MAX_HISTORY = 48
-LOG_LIMIT = 64_000
+MAX_HISTORY = 32
+LOG_LIMIT = 256_000
 WINDOWS_TERMINATE_TIMEOUT = 3.0
 WINDOWS_DRAIN_TIMEOUT = 1.5
+
+_ERROR_LINE_RE = re.compile(
+    r"(?:"
+    r"^\s*\[ERROR\]"
+    r"|BUILD FAILURE"
+    r"|COMPILATION ERROR"
+    r"|CompilationFailureException"
+    r"|Tests run:.*\b(?:Failures|Errors):\s*[1-9]\d*"
+    r"|\bCaused by:"
+    r"|\berror\s+TS\d+:"
+    r"|:\d+(?::\d+)?:\s*(?:fatal\s+)?error:"
+    r"|^Traceback \(most recent call last\):"
+    r"|\b(?:AssertionError|SyntaxError|TypeError|NameError|ImportError|ModuleNotFoundError|AttributeError|KeyError|ValueError|RuntimeError|OSError):"
+    r"|\berror\[[A-Z0-9]+\]:"
+    r"|\bnpm ERR!"
+    r"|^\s*(?:ERROR|FATAL|PANIC|FAIL|FAILED)\b[:\s]"
+    r"|^\s*(?:error|fatal|panic):(?:\s|$)"
+    r")",
+    re.MULTILINE,
+)
+
+
+def _extract_matching_blocks(
+    stdout_text: str,
+    stderr_text: str,
+    pattern: re.Pattern,
+    *,
+    context: int = 2,
+    max_chars: int = 2000,
+) -> str:
+    streams = [(label, txt) for label, txt in (("stderr", stderr_text), ("stdout", stdout_text)) if txt]
+    if not streams:
+        return ""
+    multi_stream = len(streams) > 1
+    out_lines: list[str] = []
+    used = 0
+    truncated = False
+    budget = max(64, max_chars - 36)
+
+    def append_line(line: str) -> bool:
+        nonlocal used, truncated
+        addition = len(line) + (1 if out_lines else 0)
+        if used + addition > budget:
+            truncated = True
+            return False
+        out_lines.append(line)
+        used += addition
+        return True
+
+    for label, text in streams:
+        lines = text.splitlines()
+        hit_indices = [idx for idx, line in enumerate(lines) if pattern.search(line)]
+        if not hit_indices:
+            continue
+        intervals: list[list[int]] = []
+        for idx in hit_indices:
+            lo = max(0, idx - context)
+            hi = min(len(lines), idx + context + 1)
+            if intervals and lo <= intervals[-1][1]:
+                intervals[-1][1] = max(intervals[-1][1], hi)
+            else:
+                intervals.append([lo, hi])
+        if multi_stream and not append_line(f"[{label}]"):
+            break
+        for b_idx, (lo, hi) in enumerate(intervals):
+            if b_idx > 0 and not append_line("..."):
+                break
+            for line_idx in range(lo, hi):
+                snippet = lines[line_idx]
+                if len(snippet) > 300:
+                    snippet = snippet[:297] + "..."
+                if not append_line(f"L{line_idx + 1}: {snippet}"):
+                    break
+            if truncated:
+                break
+        if truncated:
+            break
+
+    if not out_lines:
+        return ""
+    if truncated:
+        out_lines.append("...(truncated matching output)...")
+    return "\n".join(out_lines)
 
 
 async def signal_tree(pid, sig):
@@ -51,6 +136,8 @@ class CommandResult(BaseModel):
     stdout_tail: str
     stderr_tail: str
     elapsed_seconds: float
+    error_highlights: str | None = None
+    filtered_output: str | None = None
 
 
 @dataclass
@@ -68,17 +155,61 @@ class Job:
     stop_reason: str | None = None
     windows_job: object | None = None
 
-    def result(self, tail_bytes=8000):
+    def result(
+        self,
+        tail_bytes: int = 8000,
+        *,
+        mode: str = "tail",
+        filter_pattern: str | None = None,
+        filter_regex: bool = False,
+    ):
         state = "running"
+        exit_code = self.proc.returncode if self.done.is_set() else None
         if self.done.is_set():
-            state = self.stop_reason or ("succeeded" if self.proc.returncode == 0 else "failed")
-        out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
-        err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
+            state = self.stop_reason or ("succeeded" if exit_code == 0 else "failed")
+        compiled_filter = None
+        if filter_pattern:
+            compiled_filter = _compile_search_pattern(filter_pattern, regex=filter_regex, case_sensitive=False)
+
+        if mode == "head":
+            out = self.stdout[:tail_bytes].decode("utf-8", "replace")
+            err = self.stderr[:tail_bytes].decode("utf-8", "replace")
+        else:
+            out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
+            err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
+
+        truncated_failure = (
+            self.done.is_set()
+            and exit_code not in (None, 0)
+            and (len(self.stdout) > tail_bytes or len(self.stderr) > tail_bytes)
+        )
+        need_full = mode == "errors" or truncated_failure or compiled_filter is not None
+        full_out = self.stdout.decode("utf-8", "replace") if need_full else ""
+        full_err = self.stderr.decode("utf-8", "replace") if need_full else ""
+
+        error_highlights = None
+        if mode == "errors":
+            error_highlights = _extract_matching_blocks(
+                full_out, full_err, _ERROR_LINE_RE, context=2, max_chars=min(tail_bytes, 6000)
+            ) or None
+        elif truncated_failure:
+            error_highlights = _extract_matching_blocks(
+                full_out, full_err, _ERROR_LINE_RE, context=2, max_chars=2000
+            ) or None
+
+        filtered_output = None
+        if compiled_filter is not None:
+            filtered_output = _extract_matching_blocks(
+                full_out, full_err, compiled_filter, context=2, max_chars=min(tail_bytes, 16000)
+            )
+
         return CommandResult(
             job_id=self.id, project=self.project, cwd=str(self.cwd), state=state,
-            exit_code=self.proc.returncode if self.done.is_set() else None,
+            exit_code=exit_code,
             stdout_tail=out, stderr_tail=err,
             elapsed_seconds=round((self.finished or time.monotonic()) - self.started, 3),
+            error_highlights=error_highlights,
+            filtered_output=filtered_output,
         )
 
 
@@ -265,17 +396,28 @@ def register_commands(ctx):
                           )] = 60,
                           background: bool = False, project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server. If it outlives the foreground wait, use command_status or stop_command with job_id."""
+        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server. If output is truncated on failure, error_highlights extracts root-cause error lines; use command_status with mode or filter_pattern for earlier logs."""
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
                               prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-    async def command_status(job_id: str, tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000) -> CommandResult:
-        """Read the last stdout and stderr, status and exit code of your command."""
+    async def command_status(
+        job_id: str,
+        tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 8000,
+        mode: Literal["tail", "head", "errors"] = "tail",
+        filter_pattern: Annotated[str | None, Field(max_length=256)] = None,
+        filter_regex: bool = False,
+    ) -> CommandResult:
+        """Read stdout/stderr, status and exit code of your command. Use mode='head' for earliest output, 'errors' to extract error blocks, or filter_pattern (literal or filter_regex=true) to search the retained 256 KiB buffer."""
         cid, _, _ = ctx.current_call()
-        return jobs.lookup(job_id, cid).result(tail_bytes)
+        return jobs.lookup(job_id, cid).result(
+            tail_bytes,
+            mode=mode,
+            filter_pattern=filter_pattern,
+            filter_regex=filter_regex,
+        )
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def stop_command(job_id: str) -> CommandResult:

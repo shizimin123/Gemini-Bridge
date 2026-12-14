@@ -1,0 +1,375 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from gemini_bridge.command_runtime import CommandJobs, Job, LOG_LIMIT
+from gemini_bridge.i18n import save_ui_lang_pref
+from gemini_bridge.native_host import dispatch
+from gemini_bridge.owner_auth import OwnerAuth, digest
+from gemini_bridge.project_registry import (
+    INSTRUCTION_FILE_MAX_BYTES,
+    INSTRUCTION_TOTAL_MAX_BYTES,
+    Projects,
+)
+from gemini_bridge.project_tree import find_rg, search
+from gemini_bridge.service import build_app
+
+
+class _DummyProc:
+    def __init__(self, returncode: int | None):
+        self.returncode = returncode
+
+
+class MediumProjectUXTests(unittest.TestCase):
+    def setUp(self):
+        self.repo_root = Path(__file__).resolve().parents[2]
+        self._tmp_state = tempfile.TemporaryDirectory()
+        self._tmp_proj = tempfile.TemporaryDirectory(dir=self.repo_root)
+        self.addCleanup(self._tmp_state.cleanup)
+        self.addCleanup(self._tmp_proj.cleanup)
+
+        self.state = Path(self._tmp_state.name)
+        self.ws_root = Path(self._tmp_proj.name)
+        save_ui_lang_pref(self.state, "zh-CN")
+
+    def _init_project_env(self, projects_map: dict, default_name: str, *, origin: str, port: int):
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": default_name, "projects": projects_map}),
+            encoding="utf-8",
+        )
+        owner = OwnerAuth(self.state / "owner.sqlite3", origin, "fixture")
+        with owner.tx() as db:
+            tok = owner.issue(db, "test-client")
+        cid = owner.connection_id(digest(tok.refresh_token))
+        app = build_app(self.state, port, origin, nonce="nonce-ux", plugins=[])
+
+        def allow_project(proj_name: str):
+            with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+                reply = dispatch({
+                    "v": 1,
+                    "op": "policy.save",
+                    "projectId": proj_name,
+                    "revision": 0,
+                    "policy": {
+                        "connectionId": cid,
+                        "read": "allow",
+                        "write": "deny",
+                        "delete": "deny",
+                        "command": "deny",
+                        "push": "deny",
+                        "power": "deny",
+                        "tasks": {},
+                        "plugins": {},
+                    },
+                }, self.state)
+            self.assertTrue(reply["ok"], reply)
+
+        for name in projects_map:
+            allow_project(name)
+        return tok, app
+
+    def test_file_access_scope_runtime_instructions_multiproject_and_subrepos(self):
+        git_bin = shutil.which("git")
+        alpha = self.ws_root / "alpha"
+        beta = self.ws_root / "beta"
+        alpha.mkdir()
+        beta.mkdir()
+
+        # alpha: multi-repo parent dir with AGENTS.md + ignored CLAUDE.md/GEMINI.md + subrepo
+        (alpha / "AGENTS.md").write_text("# Alpha Rules\nUse Maven with JDK 8.\n", encoding="utf-8")
+        (alpha / "CLAUDE.md").write_text("Should not auto load CLAUDE\n", encoding="utf-8")
+        (alpha / "GEMINI.md").write_text("Should not auto load GEMINI\n", encoding="utf-8")
+        subrepo = alpha / "sub-service"
+        subrepo.mkdir()
+        if git_bin:
+            subprocess.run([git_bin, "init", "-q", str(subrepo)], check=True)
+            subprocess.run([git_bin, "-C", str(subrepo), "checkout", "-q", "-b", "feature-x"], check=True)
+
+        # beta: single-repo project with AGENT.md > 8 KiB + configured extra > 12 KiB total
+        if git_bin:
+            subprocess.run([git_bin, "init", "-q", str(beta)], check=True)
+        big_text = "A" * (INSTRUCTION_FILE_MAX_BYTES + 500)
+        (beta / "AGENT.md").write_text(big_text, encoding="utf-8")
+        (beta / "docs").mkdir()
+        (beta / "docs" / "extra.md").write_text("E" * 6000, encoding="utf-8")
+
+        # gamma: single file > 8 KiB alone triggers INSTRUCTION_FILE_MAX_BYTES (8192)
+        gamma = self.ws_root / "gamma"
+        gamma.mkdir()
+        (gamma / "AGENTS.md").write_text("G" * (INSTRUCTION_FILE_MAX_BYTES + 500), encoding="utf-8")
+
+        tok, app = self._init_project_env(
+            {
+                "alpha": {"root": str(alpha), "tasks": {}, "instructions": []},
+                "beta": {"root": str(beta), "tasks": {}, "instructions": ["docs/extra.md"]},
+                "gamma": {"root": str(gamma), "tasks": {}, "instructions": []},
+            },
+            "alpha",
+            origin="https://ux-scope.example",
+            port=48794,
+        )
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://ux-scope.example",
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                async def scope_for(proj_name: str) -> dict:
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "file_access_scope", "arguments": {"project": proj_name}},
+                    })
+                    self.assertEqual(resp.status_code, 200)
+                    res = resp.json()["result"]
+                    self.assertFalse(res["isError"], res)
+                    return res.get("structuredContent") or json.loads(res["content"][0]["text"])
+
+                alpha_data = await scope_for("alpha")
+                self.assertIn("runtime", alpha_data)
+                self.assertTrue(alpha_data["runtime"]["platform"])
+                self.assertTrue(alpha_data["runtime"]["shell"])
+                self.assertTrue(alpha_data["runtime"]["shell_hint"])
+
+                alpha_inst = alpha_data["instruction_contents"]
+                self.assertEqual([item["path"] for item in alpha_inst], ["AGENTS.md"])
+                self.assertIn("Alpha Rules", alpha_inst[0]["text"])
+                self.assertFalse(alpha_inst[0]["truncated"])
+                if git_bin:
+                    self.assertEqual(alpha_data["subrepos"], [{"path": "sub-service", "branch": "feature-x"}])
+
+                beta_data = await scope_for("beta")
+                self.assertEqual(beta_data["subrepos"], [])
+                beta_inst = {item["path"]: item for item in beta_data["instruction_contents"]}
+                self.assertNotIn("AGENTS.md", beta_inst)
+                self.assertIn("docs/extra.md", beta_inst)
+                self.assertIn("AGENT.md", beta_inst)
+                self.assertTrue(beta_inst["AGENT.md"]["truncated"])
+                self.assertEqual(len(beta_inst["AGENT.md"]["text"].encode("utf-8")), INSTRUCTION_TOTAL_MAX_BYTES - 6000)
+                total_bytes = sum(len(item["text"].encode("utf-8")) for item in beta_data["instruction_contents"])
+                self.assertLessEqual(total_bytes, INSTRUCTION_TOTAL_MAX_BYTES)
+
+                gamma_data = await scope_for("gamma")
+                gamma_inst = gamma_data["instruction_contents"]
+                self.assertEqual([item["path"] for item in gamma_inst], ["AGENTS.md"])
+                self.assertTrue(gamma_inst[0]["truncated"])
+                self.assertEqual(len(gamma_inst[0]["text"].encode("utf-8")), INSTRUCTION_FILE_MAX_BYTES)
+
+        asyncio.run(exercise())
+
+    def test_symlink_agents_md_is_ignored(self):
+        proj = self.ws_root / "symproj"
+        outside = self.ws_root / "outside_secret.md"
+        proj.mkdir()
+        outside.write_text("SECRET_OUTSIDE", encoding="utf-8")
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "sym", "projects": {"sym": {"root": str(proj), "tasks": {}, "instructions": []}}}),
+            encoding="utf-8",
+        )
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+
+        link_path = proj / "AGENTS.md"
+        created_real_symlink = False
+        try:
+            os.symlink(outside, link_path)
+            created_real_symlink = True
+        except OSError:
+            link_path.write_text("NORMAL", encoding="utf-8")
+
+        if created_real_symlink:
+            desc = projects.describe()
+            self.assertEqual(desc["instruction_contents"], [])
+        else:
+            orig = Projects._is_ordinary_non_symlink
+            with patch.object(Projects, "_is_ordinary_non_symlink", side_effect=lambda p, **kw: False if p.name == "AGENTS.md" else orig(p, **kw)):
+                desc = projects.describe()
+                self.assertEqual(desc["instruction_contents"], [])
+
+    def test_single_file_under_and_context_lines_parity(self):
+        proj = self.ws_root / "searchproj"
+        proj.mkdir()
+        (proj / ".git").mkdir()
+        (proj / ".git" / "config").write_text("WarningToken\n", encoding="utf-8")
+        sample = proj / "Service.java"
+        sample.write_text(
+            "\n".join([
+                "WarningToken line1",
+                "line2",
+                "line3",
+                "WarningToken line4",
+                "line5",
+                "WarningToken line6",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (proj / "other.py").write_text("pass\n", encoding="utf-8")
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "sp", "projects": {"sp": {"root": str(proj), "tasks": {}, "instructions": []}}}),
+            encoding="utf-8",
+        )
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+
+        # Single-file text + glob + group_by_file + name + .git rejection
+        text_res = search(projects, None, None, "text", "WarningToken", "Service.java", "*", False, False, 0, 10, context_lines=1)
+        self.assertEqual([m["line"] for m in text_res["matches"]], [1, 4, 6])
+        self.assertEqual(text_res["matches"][0]["before"], [])
+        self.assertEqual(text_res["matches"][0]["after"], ["line2"])
+        self.assertEqual(text_res["matches"][1]["before"], ["line3"])
+        self.assertEqual(text_res["matches"][1]["after"], ["line5"])
+        self.assertEqual(text_res["matches"][2]["before"], ["line5"])
+        self.assertEqual(text_res["matches"][2]["after"], [])
+
+        no_ctx = search(projects, None, None, "text", "WarningToken", "Service.java", "*", False, False, 0, 10, context_lines=0)
+        self.assertNotIn("before", no_ctx["matches"][0])
+        self.assertNotIn("after", no_ctx["matches"][0])
+
+        grouped = search(projects, None, None, "text", "WarningToken", "Service.java", "*", False, False, 0, 10, group_by_file=True, context_lines=2)
+        self.assertEqual(grouped["matches"][0]["match_count"], 3)
+        self.assertNotIn("before", grouped["matches"][0])
+
+        mismatch_glob = search(projects, None, None, "text", "WarningToken", "Service.java", "*.py", False, False, 0, 10)
+        self.assertEqual(mismatch_glob["matches"], [])
+
+        name_single = search(projects, None, None, "name", "Service", "Service.java", "*", False, False, 0, 10)
+        self.assertEqual(name_single["matches"], [{"path": "Service.java"}])
+
+        with self.assertRaises(PermissionError):
+            search(projects, None, None, "text", "WarningToken", ".git/config", "*", False, False, 0, 10)
+
+        # Context lines parity between rg (if available) and Python fallback on directory search
+        rg_path = find_rg() or (
+            str(Path.home() / ".cache/opencode/bin/rg.exe")
+            if (Path.home() / ".cache/opencode/bin/rg.exe").is_file()
+            else None
+        )
+        with patch.dict(os.environ, {"GEMINI_BRIDGE_RG_BIN": "off"}):
+            py_dir = search(projects, None, None, "text", "WarningToken", ".", "*.java", False, False, 0, 10, context_lines=2)
+        self.assertEqual(py_dir["matches"][1]["before"], ["line2", "line3"])
+        self.assertEqual(py_dir["matches"][1]["after"], ["line5", "WarningToken line6"])
+        if rg_path:
+            with patch.dict(os.environ, {"GEMINI_BRIDGE_RG_BIN": rg_path}):
+                rg_dir = search(projects, None, None, "text", "WarningToken", ".", "*.java", False, False, 0, 10, context_lines=2)
+            self.assertEqual(rg_dir["matches"], py_dir["matches"])
+
+    def test_command_status_highlights_head_errors_and_filter_pattern(self):
+        proj = self.ws_root / "cmdproj"
+        proj.mkdir()
+
+        def make_job(job_id: str, exit_code: int, stdout_bytes: bytes, stderr_bytes: bytes = b"") -> Job:
+            job = Job(job_id, "cid-1", "demo", proj, _DummyProc(exit_code), stdout=bytearray(stdout_bytes), stderr=bytearray(stderr_bytes))
+            job.done.set()
+            return job
+
+        # Short failure should NOT invent redundant error_highlights when tail_bytes covers everything
+        short_job = make_job("j-short", 1, b"[ERROR] Failed on line 3\n")
+        short_res = short_job.result(tail_bytes=8000)
+        self.assertIsNone(short_res.error_highlights)
+
+        # Long (> 8 KB) failure should retain up to 256 KB buffer and auto-extract root-cause highlights
+        early_head = b"[INFO] BUILD START HEADER\n"
+        early_error = (
+            b"[INFO] Compiling module A\n"
+            b"[ERROR] src/main/java/Demo.java:[42,9] cannot find symbol\n"
+            b"Caused by: java.lang.IllegalStateException: boom\n"
+            b"src/app.ts(10,3): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+        )
+        middle_noise = (b"[INFO] Running routine check ok\n" * 3500)  # > 100 KB, well inside 256 KB
+        tail_noise = b"[INFO] Reactor Summary: skipped trailing noise\n" * 300
+        full_stdout = (early_head + early_error + middle_noise + tail_noise)[-LOG_LIMIT:]
+
+        long_job = make_job("j-long", 1, full_stdout, b"Traceback (most recent call last):\n  File 'a.py', line 1\nAssertionError: bad\n")
+        self.assertGreater(len(long_job.stdout), 64_000)
+
+        default_res = long_job.result(tail_bytes=8000)
+        self.assertIsNotNone(default_res.error_highlights)
+        self.assertIn("cannot find symbol", default_res.error_highlights)
+        self.assertIn("AssertionError", default_res.error_highlights)
+        self.assertLessEqual(len(default_res.error_highlights), 2100)
+
+        head_res = long_job.result(tail_bytes=300, mode="head")
+        self.assertTrue(head_res.stdout_tail.startswith("[INFO] BUILD START HEADER"))
+
+        errors_res = long_job.result(tail_bytes=4000, mode="errors")
+        self.assertIsNotNone(errors_res.error_highlights)
+        self.assertIn("error TS2322", errors_res.error_highlights)
+
+        filter_res = long_job.result(tail_bytes=4000, filter_pattern="TS2322")
+        self.assertIsNotNone(filter_res.filtered_output)
+        self.assertIn("error TS2322", filter_res.filtered_output)
+
+        regex_res = long_job.result(tail_bytes=4000, filter_pattern=r"symbol|AssertionError", filter_regex=True)
+        self.assertIn("cannot find symbol", regex_res.filtered_output)
+        self.assertIn("AssertionError", regex_res.filtered_output)
+
+        no_match_res = long_job.result(tail_bytes=4000, filter_pattern="NO_SUCH_TOKEN_XYZ")
+        self.assertEqual(no_match_res.filtered_output, "")
+
+        with self.assertRaisesRegex(ValueError, "nested quantifiers"):
+            long_job.result(tail_bytes=4000, filter_pattern="(a+)+", filter_regex=True)
+
+        # Verify MCP command_status tool exposes the new arguments cleanly
+        tok, app = self._init_project_env(
+            {"cmdproj": {"root": str(proj), "tasks": {}, "instructions": []}},
+            "cmdproj",
+            origin="https://ux-cmd.example",
+            port=48795,
+        )
+
+        # Inject our synthetic completed job into the live CommandJobs registry via Job lookup test
+        jobs = CommandJobs()
+        jobs.jobs[long_job.id] = long_job
+        self.assertEqual(jobs.lookup(long_job.id, "cid-1").result(tail_bytes=4000, filter_pattern="TS2322").filtered_output, filter_res.filtered_output)
+
+        # Verify MCP tool schemas & batch_search with single-file under + context_lines end-to-end
+        (proj / "App.java").write_text("line1\nTargetCall();\nline3\n", encoding="utf-8")
+
+        async def exercise_mcp():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://ux-cmd.example",
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                list_resp = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+                self.assertEqual(list_resp.status_code, 200)
+                tools = {t["name"]: t for t in list_resp.json()["result"]["tools"]}
+                cmd_props = tools["command_status"]["inputSchema"]["properties"]
+                self.assertTrue({"mode", "filter_pattern", "filter_regex"} <= set(cmd_props))
+                search_props = tools["search_files"]["inputSchema"]["properties"]
+                self.assertIn("context_lines", search_props)
+
+                batch_resp = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "batch_search",
+                        "arguments": {
+                            "queries": [
+                                {"query": "TargetCall", "mode": "text", "under": "App.java", "group_by_file": False, "context_lines": 1},
+                            ],
+                        },
+                    },
+                })
+                self.assertEqual(batch_resp.status_code, 200)
+                res = batch_resp.json()["result"]
+                self.assertFalse(res["isError"], res)
+                data = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+                hit = data["results"][0]["matches"][0]
+                self.assertEqual(hit["before"], ["line1"])
+                self.assertEqual(hit["after"], ["line3"])
+
+        asyncio.run(exercise_mcp())
+
+
+if __name__ == "__main__":
+    unittest.main()
