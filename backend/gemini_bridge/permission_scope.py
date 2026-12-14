@@ -199,6 +199,20 @@ def preview(action, args, scope, *, lang=None, allow_hints=False):
     return signature, diff
 
 
+_REDUNDANT_GIT_LIST_FLAGS = {
+    "branches": frozenset({"-a", "--all", "-v", "-vv", "--list"}),
+    "remotes": frozenset({"-v", "--verbose"}),
+    "tags": frozenset({"-l", "--list"}),
+    "stash_list": frozenset(),
+}
+_GIT_LOG_VALUE_FLAGS = ("--grep", "--author", "--committer", "--since", "--after", "--until", "--before")
+_GIT_LOG_INT_FLAGS = ("-n", "--max-count", "--skip")
+
+
+def _valid_git_filter_value(val: str) -> bool:
+    return bool(val) and len(val) <= 256 and "\0" not in val and "\r" not in val and "\n" not in val
+
+
 def scoped_git(a, checkout, projects, *, directory=None):
     args = a["args"]
     paths = [checkout]
@@ -219,12 +233,21 @@ def scoped_git(a, checkout, projects, *, directory=None):
 
     if "action" in a:
         action = a["action"]
+        if action in _REDUNDANT_GIT_LIST_FLAGS:
+            allowed_list_flags = _REDUNDANT_GIT_LIST_FLAGS[action]
+            if flags and any(x not in allowed_list_flags for x in flags):
+                raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+            return ("read",), paths
+
         allowed = {
             "--short",
             "--branch",
             "--porcelain",
             "--porcelain=v1",
             "--stat",
+            "--shortstat",
+            "--numstat",
+            "--summary",
             "--name-only",
             "--name-status",
             "--cached",
@@ -236,13 +259,59 @@ def scoped_git(a, checkout, projects, *, directory=None):
             "--abbrev-ref",
             "--show-toplevel",
             "--verify",
-            "-n",
             "--no-patch",
+            "-s",
+            "--no-merges",
+            "--merges",
+            "--first-parent",
+            "-i",
+            "--regexp-ignore-case",
+            "--fixed-strings",
+            "-F",
+            "--reverse",
+            "--date=short",
+            "--date=iso",
+            "--date=iso-strict",
+            "--date=relative",
+            "--word-diff",
+            "--no-color",
         }
-        if flags and (
-            action in {"branches", "remotes", "tags", "stash_list"}
-            or not all(x in allowed or re.fullmatch(r"-[1-9][0-9]{0,2}", x) or ref(x) for x in flags)
-        ):
+        i = 0
+        while i < len(flags):
+            x = flags[i]
+            if action == "log":
+                if x in _GIT_LOG_INT_FLAGS:
+                    if i + 1 >= len(flags) or not re.fullmatch(r"[0-9]{1,4}", flags[i + 1]):
+                        raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+                    i += 2
+                    continue
+                if re.fullmatch(r"(?:--max-count=|--skip=|-n)[0-9]{1,4}", x):
+                    i += 1
+                    continue
+                matched_eq = False
+                for key in _GIT_LOG_VALUE_FLAGS:
+                    prefix = key + "="
+                    if x.startswith(prefix):
+                        if not _valid_git_filter_value(x[len(prefix):]):
+                            raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+                        matched_eq = True
+                        break
+                if matched_eq:
+                    i += 1
+                    continue
+                if x in _GIT_LOG_VALUE_FLAGS:
+                    if (
+                        i + 1 >= len(flags)
+                        or flags[i + 1].startswith("-")
+                        or not _valid_git_filter_value(flags[i + 1])
+                    ):
+                        raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+                    i += 2
+                    continue
+
+            if x in allowed or re.fullmatch(r"-[1-9][0-9]{0,3}", x) or ref(x):
+                i += 1
+                continue
             raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
         return ("read",), paths
 

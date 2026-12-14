@@ -334,7 +334,7 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
 
     if name in ("git_read", "git_exec"):
         sub = args.get("action") or args.get("subcommand") or ""
-        extra = " ".join(str(x) for x in (args.get("args") or [])[:4])
+        extra = " ".join(str(x) for x in (args.get("args") or [])[:8])
         repo = _display_path(args.get("repo_path", "."), short_path=short_path)
         cmd_part = f"git {sub} {extra}".strip()
         return f"{_truncate_str(cmd_part, 90)} ({repo})"

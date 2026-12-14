@@ -28,6 +28,13 @@ _READ_SUBCOMMANDS = {
     "stash_list": ["stash", "list"],
 }
 
+_REDUNDANT_LIST_ARGS = {
+    "branches": frozenset({"-a", "--all", "-v", "-vv", "--list"}),
+    "remotes": frozenset({"-v", "--verbose"}),
+    "tags": frozenset({"-l", "--list"}),
+    "stash_list": frozenset(),
+}
+
 _EXEC_SUBCOMMANDS = {
     "add",
     "branch",
@@ -224,12 +231,17 @@ def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
             raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
         _validate_args(args, blocked, subcommand=action)
         base_args = list(_READ_SUBCOMMANDS[action])
-        # Keep branches/remotes/tags/stash_list strictly read-only by ignoring extra mutating flags unless simple refs/format
-        if action in ("branches", "remotes", "tags", "stash_list") and args:
-            raise ValueError(f"Action {action!r} does not accept extra args.")
+        # Ignore redundant read-only listing flags (e.g. branches -a) while rejecting anything else.
+        if action in _REDUNDANT_LIST_ARGS:
+            allowed_redundant = _REDUNDANT_LIST_ARGS[action]
+            if any(arg not in allowed_redundant for arg in args):
+                raise ValueError(f"Action {action!r} does not accept extra args.")
+            effective_args = []
+        else:
+            effective_args = args
         git_bin = require_git()
         return await asyncio.to_thread(
-            _run_git_sync, git_bin, repo_dir, [*base_args, *args], timeout_seconds, max_output_chars
+            _run_git_sync, git_bin, repo_dir, [*base_args, *effective_args], timeout_seconds, max_output_chars
         )
 
     @mcp.tool(annotations=mutating)

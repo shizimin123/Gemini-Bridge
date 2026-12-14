@@ -12,8 +12,8 @@ from .platform_files import open_read, validate_windows_path
 
 
 AUTO_INSTRUCTION_NAMES = ("AGENTS.md", "AGENT.md")
-INSTRUCTION_FILE_MAX_BYTES = 8 * 1024
-INSTRUCTION_TOTAL_MAX_BYTES = 12 * 1024
+INSTRUCTION_FILE_MAX_BYTES = 16 * 1024
+INSTRUCTION_TOTAL_MAX_BYTES = 24 * 1024
 
 
 def find_git() -> str | None:
@@ -208,8 +208,59 @@ class Projects:
             remaining -= used_bytes
         return paths, contents
 
+    @classmethod
+    def _read_git_branch_fast(cls, repo_dir: Path) -> str:
+        git_entry = repo_dir / ".git"
+        try:
+            marker_info = git_entry.lstat()
+        except OSError:
+            return "(unknown)"
+        if stat.S_ISLNK(marker_info.st_mode):
+            return "(unknown)"
+        if os.name == "nt" and getattr(marker_info, "st_file_attributes", 0) & 0x400:
+            return "(unknown)"
+
+        head_file: Path | None = None
+        if stat.S_ISDIR(marker_info.st_mode):
+            head_file = git_entry / "HEAD"
+        elif stat.S_ISREG(marker_info.st_mode):
+            try:
+                fd = open_read(git_entry)
+                with os.fdopen(fd, "rb") as stream:
+                    raw = stream.read(512)
+                text = raw.decode("utf-8", errors="replace").strip()
+                if text.startswith("gitdir:"):
+                    gitdir_raw = text[7:].strip()
+                    gitdir_path = Path(gitdir_raw)
+                    if not gitdir_path.is_absolute():
+                        gitdir_path = repo_dir / gitdir_path
+                    if not gitdir_path.is_symlink():
+                        head_file = gitdir_path / "HEAD"
+            except (OSError, PermissionError, ValueError):
+                return "(unknown)"
+
+        if head_file is None or not cls._is_ordinary_non_symlink(head_file, directory=False):
+            return "(unknown)"
+        try:
+            fd = open_read(head_file)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return "(unknown)"
+                raw = stream.read(512)
+        except (OSError, PermissionError, ValueError):
+            return "(unknown)"
+        head_text = raw.decode("utf-8", errors="replace").strip()
+        if not head_text:
+            return "(unknown)"
+        if head_text.startswith("ref:"):
+            ref_target = head_text[4:].strip()
+            if ref_target.startswith("refs/heads/"):
+                return ref_target[len("refs/heads/"):] or "(detached)"
+            return "(detached)"
+        return "(detached)"
+
     def _discover_subrepos(self, checkout: Path, limit: int = 32) -> list[dict]:
-        if (checkout / ".git").exists() or not find_git():
+        if (checkout / ".git").exists():
             return []
         try:
             with os.scandir(checkout) as it:
@@ -236,12 +287,7 @@ class Projects:
                 child = self.path(checkout, entry.name)
             except (OSError, PermissionError, ValueError):
                 continue
-            try:
-                branch = git(child, "branch", "--show-current").decode("utf-8", errors="replace").strip()
-                if not branch:
-                    branch = "(detached)"
-            except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                branch = "(unknown)"
+            branch = self._read_git_branch_fast(child)
             subrepos.append({"path": entry.name, "branch": branch})
             if len(subrepos) >= limit:
                 break

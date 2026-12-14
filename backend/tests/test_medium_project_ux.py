@@ -95,15 +95,15 @@ class MediumProjectUXTests(unittest.TestCase):
             subprocess.run([git_bin, "init", "-q", str(subrepo)], check=True)
             subprocess.run([git_bin, "-C", str(subrepo), "checkout", "-q", "-b", "feature-x"], check=True)
 
-        # beta: single-repo project with AGENT.md > 8 KiB + configured extra > 12 KiB total
+        # beta: single-repo project with AGENT.md > 16 KiB + configured extra > 24 KiB total
         if git_bin:
             subprocess.run([git_bin, "init", "-q", str(beta)], check=True)
         big_text = "A" * (INSTRUCTION_FILE_MAX_BYTES + 500)
         (beta / "AGENT.md").write_text(big_text, encoding="utf-8")
         (beta / "docs").mkdir()
-        (beta / "docs" / "extra.md").write_text("E" * 6000, encoding="utf-8")
+        (beta / "docs" / "extra.md").write_text("E" * 12000, encoding="utf-8")
 
-        # gamma: single file > 8 KiB alone triggers INSTRUCTION_FILE_MAX_BYTES (8192)
+        # gamma: single file > 16 KiB alone triggers INSTRUCTION_FILE_MAX_BYTES (16384)
         gamma = self.ws_root / "gamma"
         gamma.mkdir()
         (gamma / "AGENTS.md").write_text("G" * (INSTRUCTION_FILE_MAX_BYTES + 500), encoding="utf-8")
@@ -157,7 +157,7 @@ class MediumProjectUXTests(unittest.TestCase):
                 self.assertIn("docs/extra.md", beta_inst)
                 self.assertIn("AGENT.md", beta_inst)
                 self.assertTrue(beta_inst["AGENT.md"]["truncated"])
-                self.assertEqual(len(beta_inst["AGENT.md"]["text"].encode("utf-8")), INSTRUCTION_TOTAL_MAX_BYTES - 6000)
+                self.assertEqual(len(beta_inst["AGENT.md"]["text"].encode("utf-8")), INSTRUCTION_TOTAL_MAX_BYTES - 12000)
                 total_bytes = sum(len(item["text"].encode("utf-8")) for item in beta_data["instruction_contents"])
                 self.assertLessEqual(total_bytes, INSTRUCTION_TOTAL_MAX_BYTES)
 
@@ -416,6 +416,98 @@ class MediumProjectUXTests(unittest.TestCase):
                 self.assertEqual(hit["after"], ["line3"])
 
         asyncio.run(exercise_mcp())
+
+    def test_discover_subrepos_reads_head_without_git_subprocess(self):
+        parent = self.ws_root / "multirepo-fast"
+        parent.mkdir()
+        svc_a = parent / "svc-a"
+        svc_b = parent / "svc-b"
+        (svc_a / ".git").mkdir(parents=True)
+        (svc_a / ".git" / "HEAD").write_text("ref: refs/heads/feat/demo\n", encoding="utf-8")
+        (svc_b / ".git").mkdir(parents=True)
+        (svc_b / ".git" / "HEAD").write_text("0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "mr", "projects": {"mr": {"root": str(parent), "tasks": {}, "instructions": []}}}),
+            encoding="utf-8",
+        )
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+        with patch("gemini_bridge.project_registry.git", side_effect=AssertionError("must not invoke git subprocess")):
+            desc = projects.describe()
+        self.assertEqual(
+            desc["subrepos"],
+            [
+                {"path": "svc-a", "branch": "feat/demo"},
+                {"path": "svc-b", "branch": "(detached)"},
+            ],
+        )
+
+    def test_git_read_supports_log_filters_and_redundant_branches_flag(self):
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("git binary not installed")
+
+        repo = self.ws_root / "gitfilter"
+        repo.mkdir()
+        subprocess.run([git_bin, "init", "-q", str(repo)], check=True)
+        subprocess.run([git_bin, "-C", str(repo), "config", "user.name", "Tester"], check=True)
+        subprocess.run([git_bin, "-C", str(repo), "config", "user.email", "tester@example.invalid"], check=True)
+        (repo / "a.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(repo), "add", "a.txt"], check=True)
+        subprocess.run([git_bin, "-C", str(repo), "commit", "-q", "-m", "feat: 防欺凌告警"], check=True)
+        (repo / "b.txt").write_text("two\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(repo), "add", "b.txt"], check=True)
+        subprocess.run([git_bin, "-C", str(repo), "commit", "-q", "-m", "chore: normal update"], check=True)
+
+        tok, app = self._init_project_env(
+            {"gf": {"root": str(repo), "tasks": {}, "instructions": []}},
+            "gf",
+            origin="https://ux-git.example",
+            port=48796,
+        )
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://ux-git.example",
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                async def call_git_read(action: str, args: list[str]):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "git_read", "arguments": {"repo_path": ".", "action": action, "args": args}},
+                    })
+                    self.assertEqual(resp.status_code, 200)
+                    return resp.json()["result"]
+
+                grep_res = await call_git_read("log", ["--all", "--oneline", "--grep=防欺凌", "-n", "10"])
+                self.assertFalse(grep_res["isError"], grep_res)
+                grep_data = grep_res.get("structuredContent") or json.loads(grep_res["content"][0]["text"])
+                self.assertEqual(grep_data["exit_code"], 0)
+                self.assertIn("防欺凌", grep_data["stdout"])
+                self.assertNotIn("normal update", grep_data["stdout"])
+
+                author_res = await call_git_read("log", ["--author=Tester", "--no-merges", "--max-count=5"])
+                self.assertFalse(author_res["isError"], author_res)
+                author_data = author_res.get("structuredContent") or json.loads(author_res["content"][0]["text"])
+                self.assertEqual(author_data["exit_code"], 0)
+
+                branch_res = await call_git_read("branches", ["-a"])
+                self.assertFalse(branch_res["isError"], branch_res)
+                branch_data = branch_res.get("structuredContent") or json.loads(branch_res["content"][0]["text"])
+                self.assertEqual(branch_data["exit_code"], 0)
+
+                for bad_action, bad_args in (
+                    ("branches", ["-D", "main"]),
+                    ("log", ["--exec=calc"]),
+                    ("log", ["--grep", "--exec=calc"]),
+                ):
+                    denied = await call_git_read(bad_action, bad_args)
+                    self.assertTrue(denied["isError"], (bad_action, bad_args, denied))
+
+        asyncio.run(exercise())
 
 
 if __name__ == "__main__":
