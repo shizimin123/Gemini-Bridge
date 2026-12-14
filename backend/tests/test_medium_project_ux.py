@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -49,6 +50,7 @@ class MediumProjectUXTests(unittest.TestCase):
         with owner.tx() as db:
             tok = owner.issue(db, "test-client")
         cid = owner.connection_id(digest(tok.refresh_token))
+        self._last_cid = cid
         app = build_app(self.state, port, origin, nonce="nonce-ux", plugins=[])
 
         def allow_project(proj_name: str):
@@ -318,12 +320,20 @@ class MediumProjectUXTests(unittest.TestCase):
             long_job.result(tail_bytes=4000, filter_pattern="(a+)+", filter_regex=True)
 
         # Verify MCP command_status tool exposes the new arguments cleanly
-        tok, app = self._init_project_env(
-            {"cmdproj": {"root": str(proj), "tasks": {}, "instructions": []}},
-            "cmdproj",
-            origin="https://ux-cmd.example",
-            port=48795,
-        )
+        captured_jobs: list[CommandJobs] = []
+        orig_cmd_init = CommandJobs.__init__
+
+        def _capture_jobs(inst, *args, **kwargs):
+            orig_cmd_init(inst, *args, **kwargs)
+            captured_jobs.append(inst)
+
+        with patch.object(CommandJobs, "__init__", _capture_jobs):
+            tok, app = self._init_project_env(
+                {"cmdproj": {"root": str(proj), "tasks": {}, "instructions": []}},
+                "cmdproj",
+                origin="https://ux-cmd.example",
+                port=48795,
+            )
 
         # Inject our synthetic completed job into the live CommandJobs registry via Job lookup test
         jobs = CommandJobs()
@@ -343,13 +353,50 @@ class MediumProjectUXTests(unittest.TestCase):
                 self.assertEqual(list_resp.status_code, 200)
                 tools = {t["name"]: t for t in list_resp.json()["result"]["tools"]}
                 cmd_props = tools["command_status"]["inputSchema"]["properties"]
-                self.assertTrue({"mode", "filter_pattern", "filter_regex"} <= set(cmd_props))
+                self.assertTrue({"mode", "filter_pattern", "filter_regex", "wait_seconds"} <= set(cmd_props))
+                self.assertEqual(tools["run_command"]["inputSchema"]["properties"]["command"]["maxLength"], 16000)
                 search_props = tools["search_files"]["inputSchema"]["properties"]
                 self.assertIn("context_lines", search_props)
 
-                batch_resp = await client.post("/mcp", json={
+                live_jobs = captured_jobs[0]
+                loop = asyncio.get_running_loop()
+                fast_job = Job("wait-fast", self._last_cid, "cmdproj", proj, _DummyProc(0), stdout=bytearray(b"EARLY_DONE\n"))
+                slow_job = Job("wait-slow", self._last_cid, "cmdproj", proj, _DummyProc(None), stdout=bytearray(b"STILL_GOING\n"))
+                live_jobs.jobs[fast_job.id] = fast_job
+                live_jobs.jobs[slow_job.id] = slow_job
+                loop.call_later(0.15, fast_job.done.set)
+
+                t0 = time.monotonic()
+                fast_resp = await client.post("/mcp", json={
                     "jsonrpc": "2.0",
                     "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "command_status", "arguments": {"job_id": "wait-fast", "wait_seconds": 5}},
+                })
+                wait_elapsed = time.monotonic() - t0
+                self.assertEqual(fast_resp.status_code, 200)
+                fast_res = fast_resp.json()["result"]
+                self.assertFalse(fast_res["isError"], fast_res)
+                fast_data = fast_res.get("structuredContent") or json.loads(fast_res["content"][0]["text"])
+                self.assertEqual(fast_data["state"], "succeeded")
+                self.assertIn("EARLY_DONE", fast_data["stdout_tail"])
+                self.assertLess(wait_elapsed, 2.0)
+
+                slow_resp = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "command_status", "arguments": {"job_id": "wait-slow", "wait_seconds": 0.08}},
+                })
+                self.assertEqual(slow_resp.status_code, 200)
+                slow_res = slow_resp.json()["result"]
+                self.assertFalse(slow_res["isError"], slow_res)
+                slow_data = slow_res.get("structuredContent") or json.loads(slow_res["content"][0]["text"])
+                self.assertEqual(slow_data["state"], "running")
+
+                batch_resp = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 4,
                     "method": "tools/call",
                     "params": {
                         "name": "batch_search",

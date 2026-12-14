@@ -288,3 +288,46 @@ class WindowsRuntime(unittest.TestCase):
                 target.write_text("v3-changed-after-preview", encoding="utf-8")
                 with self.assertRaises(ValueError):
                     trash.run("edited.txt", "trash", preview2["confirmation_token"], None, None)
+
+    def test_powershell_job_skips_join_shell_for_legacy_powershell_and_keeps_for_pwsh(self):
+        from gemini_bridge.windows_jobs import powershell_job
+
+        with patch("gemini_bridge.windows_jobs._resolve_powershell", return_value=r"C:\Windows\System32\powershell.exe"):
+            handle, wrapped = powershell_job("Write-Output 'ok'")
+            try:
+                self.assertNotIn("gemini_bridge.windows_shell", wrapped)
+                self.assertNotIn("--join-shell", wrapped[-1])
+                self.assertIsNone(handle.temp_path)
+            finally:
+                handle.close()
+
+        with patch("gemini_bridge.windows_jobs._resolve_powershell", return_value=r"C:\Program Files\PowerShell\7\pwsh.exe"):
+            handle, wrapped = powershell_job("Write-Output 'ok'")
+            try:
+                self.assertIn("gemini_bridge.windows_shell", wrapped)
+                self.assertIn("--join-shell", wrapped[-1])
+                self.assertIsNone(handle.temp_path)
+            finally:
+                handle.close()
+
+    def test_powershell_long_command_runs_and_cleans_temp_file(self):
+        from gemini_bridge.command_runtime import CommandJobs
+        from gemini_bridge.windows_jobs import INLINE_COMMAND_MAX_CHARS
+
+        long_cmd = ("# " + ("a" * (INLINE_COMMAND_MAX_CHARS + 1500)) + "\n") + "Write-Output 'LONG_CMD_OK'; exit 3"
+
+        async def run(cwd):
+            cmd_tmp = cwd / "cmdtmp"
+            cmd_tmp.mkdir()
+            jobs = CommandJobs()
+            try:
+                with patch.object(tempfile, "tempdir", str(cmd_tmp)):
+                    result = await jobs.run(long_cmd, cwd, "connection", "project", 20, False)
+                self.assertEqual(result.exit_code, 3, result.stderr_tail)
+                self.assertIn("LONG_CMD_OK", result.stdout_tail)
+                self.assertEqual(list(cmd_tmp.glob("gb-cmd-*")), [])
+            finally:
+                await jobs.shutdown()
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(run(Path(folder)))

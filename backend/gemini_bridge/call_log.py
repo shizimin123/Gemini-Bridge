@@ -348,6 +348,9 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
 
     if name == "command_status":
         parts = [f"job={args.get('job_id', '')}"]
+        wait_s = args.get("wait_seconds")
+        if isinstance(wait_s, (int, float)) and wait_s > 0:
+            parts.append(f"wait={wait_s:g}s")
         if args.get("mode") and args.get("mode") != "tail":
             parts.append(f"mode={args['mode']}")
         if args.get("filter_pattern"):

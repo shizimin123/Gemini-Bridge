@@ -389,14 +389,14 @@ def register_commands(ctx):
                      impact_args={"cwd": str(cwd)})
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
-    async def run_command(command: Annotated[str, Field(min_length=1, max_length=4000)],
+    async def run_command(command: Annotated[str, Field(min_length=1, max_length=16000)],
                           cwd: str = ".",
                           timeout_seconds: Annotated[float, Field(
                               gt=0, le=1800, description="Foreground wait in seconds. For long tests, request up to 1800 (30 minutes)."
                           )] = 60,
                           background: bool = False, project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server. If output is truncated on failure, error_highlights extracts root-cause error lines; use command_status with mode or filter_pattern for earlier logs."""
+        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server, then wait with command_status(job_id=..., wait_seconds=30) instead of calling Start-Sleep/sleep. If output is truncated on failure, error_highlights extracts root-cause error lines; use command_status with mode or filter_pattern for earlier logs."""
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
@@ -409,10 +409,15 @@ def register_commands(ctx):
         mode: Literal["tail", "head", "errors"] = "tail",
         filter_pattern: Annotated[str | None, Field(max_length=256)] = None,
         filter_regex: bool = False,
+        wait_seconds: Annotated[float, Field(ge=0, le=60)] = 0,
     ) -> CommandResult:
-        """Read stdout/stderr, status and exit code of your command. Use mode='head' for earliest output, 'errors' to extract error blocks, or filter_pattern (literal or filter_regex=true) to search the retained 256 KiB buffer."""
+        """Read stdout/stderr, status and exit code of your command. Pass wait_seconds (0–60) to wait until completion or timeout (returns immediately when finished; prefer this over Start-Sleep/sleep polling). Use mode='head' for earliest output, 'errors' to extract error blocks, or filter_pattern (literal or filter_regex=true) to search the retained 256 KiB buffer."""
         cid, _, _ = ctx.current_call()
-        return jobs.lookup(job_id, cid).result(
+        job = jobs.lookup(job_id, cid)
+        if wait_seconds > 0 and not job.done.is_set():
+            with anyio.move_on_after(wait_seconds):
+                await job.done.wait()
+        return job.result(
             tail_bytes,
             mode=mode,
             filter_pattern=filter_pattern,

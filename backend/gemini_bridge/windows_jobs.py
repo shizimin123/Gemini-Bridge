@@ -1,15 +1,19 @@
 """Contain a Windows command and all descendants in a kill-on-close job."""
 import base64
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 
 import win32api
 import win32con
 import win32event
 import win32job
+
+INLINE_COMMAND_MAX_CHARS = 3000
 
 
 def environment():
@@ -50,36 +54,78 @@ def powershell_job(command):
     binary = _resolve_powershell()
     if not binary:
         raise FileNotFoundError("PowerShell is required to run commands.")
+    is_pwsh = os.path.basename(binary).casefold() == "pwsh.exe"
     name = "GeminiBridge-" + uuid.uuid4().hex
     stopping = win32event.CreateEvent(None, True, False, name + "-stopping")
-    python = supervisor_python().replace("'", "''")
-    # Store execution aliases can start pwsh through a broker outside the
-    # launcher's job. Enrol the interpreter identified by its own $PID first.
-    payload = base64.b64encode(command.encode("utf-8")).decode("ascii")
+    header = ""
+    if is_pwsh:
+        # Store execution aliases can start pwsh through a broker outside the
+        # launcher's job. Enrol the interpreter identified by its own $PID first.
+        python = supervisor_python().replace("'", "''")
+        header = (
+            f"& '{python}' -I -m gemini_bridge.windows_jobs --join-shell {name} $PID\n"
+            "if (!$? -or $LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('Cannot supervise PowerShell.'); exit 125 }\n"
+        )
+
+    temp_path = None
+    if len(command) <= INLINE_COMMAND_MAX_CHARS:
+        payload = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        load_source = f"$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}'))\n"
+    else:
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                prefix="gb-cmd-",
+                suffix=".txt",
+                delete=False,
+            ) as tmp:
+                tmp.write(command)
+                temp_path = tmp.name
+        except BaseException:
+            stopping.Close()
+            raise
+        escaped_tmp = temp_path.replace("'", "''")
+        load_source = (
+            f"$__gb_cmd = '{escaped_tmp}'\n"
+            "try { $source = [System.IO.File]::ReadAllText($__gb_cmd, [Text.UTF8Encoding]::new($false)) }\n"
+            "finally { Remove-Item -LiteralPath $__gb_cmd -Force -ErrorAction SilentlyContinue }\n"
+        )
+
     script = (
-        f"& '{python}' -I -m gemini_bridge.windows_jobs --join-shell {name} $PID\n"
-        "if (!$? -or $LASTEXITCODE -ne 0) { [Console]::Error.WriteLine('Cannot supervise PowerShell.'); exit 125 }\n"
+        f"{header}"
         "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-        f"$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{payload}'))\n"
+        f"{load_source}"
         ". ([ScriptBlock]::Create($source))\n"
         "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
     )
     argv = [binary, "-NoProfile", "-NonInteractive", "-Command", script]
-    if os.path.basename(binary).casefold() == "pwsh.exe":
-        # A Store shell can start in a different job hierarchy from its launcher.
-        # Assign the shell at creation and keep its descendants in that tree.
-        job = create_kill_on_close_job(name)
-        return PowerShellJob(job, stopping), [
-            sys.executable, "-I", "-m", "gemini_bridge.windows_shell", name, *argv,
-        ]
-    job, wrapped = contained(argv, name)
-    return PowerShellJob(job, stopping), wrapped
+    try:
+        if is_pwsh:
+            # A Store shell can start in a different job hierarchy from its launcher.
+            # Assign the shell at creation and keep its descendants in that tree.
+            job = create_kill_on_close_job(name)
+            return PowerShellJob(job, stopping, temp_path=temp_path), [
+                sys.executable, "-I", "-m", "gemini_bridge.windows_shell", name, *argv,
+            ]
+        job, wrapped = contained(argv, name)
+        return PowerShellJob(job, stopping, temp_path=temp_path), wrapped
+    except BaseException:
+        stopping.Close()
+        if temp_path is not None:
+            try:
+                Path(temp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 class PowerShellJob:
-    def __init__(self, job, stopping):
+    def __init__(self, job, stopping, *, temp_path=None):
         self.job = job
         self.stopping = stopping
+        self.temp_path = temp_path
 
     def terminate(self):
         # Close admission before termination, including during broker startup.
@@ -91,8 +137,17 @@ class PowerShellJob:
         return info["ActiveProcesses"]
 
     def close(self):
-        self.job.Close()
-        self.stopping.Close()
+        try:
+            self.job.Close()
+        finally:
+            try:
+                self.stopping.Close()
+            finally:
+                if self.temp_path is not None:
+                    try:
+                        Path(self.temp_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
 
 def join_shell(name, pid):
