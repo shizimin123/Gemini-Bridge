@@ -389,7 +389,13 @@ class Resolver:
             checkout = self.projects.file_path(a["repo_path"])
             project_roots = self.project_roots(checkouts)
             project = self.owner(checkout, project_roots)
-            self.projects.select(project, str(checkout), checkouts=checkouts)
+            nested_repo = (
+                checkout.is_dir()
+                and (checkout / ".git").exists()
+                and not (checkout / ".git").is_symlink()
+            )
+            if not nested_repo:
+                self.projects.select(project, str(checkout), checkouts=checkouts)
             rights, paths = scoped_git(a, checkout, self.projects, directory=self.store.directory)
             detail = json.dumps([a.get("action", a.get("subcommand")), *a["args"]], ensure_ascii=False)
             impact_args = {"args": detail}

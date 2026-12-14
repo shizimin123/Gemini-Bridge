@@ -1,9 +1,13 @@
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -263,6 +267,217 @@ class SearchAndOutlineTests(unittest.TestCase):
                 self.assertEqual(outline_data["results"][1]["language"], "python")
 
         asyncio.run(exercise())
+
+    def test_rg_timeout_raises_without_python_fallback(self):
+        class _SlowRgProc:
+            def __init__(self):
+                self._stopped = threading.Event()
+                self.stderr = io.BytesIO(b"")
+                self.stdout = self._iter_lines()
+
+            def _iter_lines(self):
+                self._stopped.wait(timeout=2.0)
+                if False:
+                    yield b""
+
+            def poll(self):
+                return -15 if self._stopped.is_set() else None
+
+            def terminate(self):
+                self._stopped.set()
+
+            def kill(self):
+                self._stopped.set()
+
+            def wait(self, timeout=None):
+                self._stopped.wait(timeout=timeout or 2.0)
+                return -15
+
+        for mode in ("text", "name"):
+            with (
+                patch("gemini_bridge.project_tree.find_rg", return_value="rg"),
+                patch("gemini_bridge.project_tree.subprocess.Popen", side_effect=lambda *a, **kw: _SlowRgProc()),
+                patch("gemini_bridge.project_tree.files_under") as mock_files_under,
+            ):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    search(
+                        self.projects, None, None, mode, "WarningPushEvent", ".", "*",
+                        False, False, 0, 10, regex=False, timeout_seconds=0.05,
+                    )
+                mock_files_under.assert_not_called()
+
+    def test_python_fallback_non_regex_respects_timeout(self):
+        def _slow_walk(*args, **kwargs):
+            for _ in range(5):
+                time.sleep(0.03)
+                yield (str(self.proj), [], ["worker.py"])
+
+        for mode in ("text", "name"):
+            with (
+                patch("gemini_bridge.project_tree.find_rg", return_value=None),
+                patch("gemini_bridge.project_tree.git", side_effect=FileNotFoundError("no git")),
+                patch("gemini_bridge.project_tree.os.walk", side_effect=_slow_walk),
+            ):
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    search(
+                        self.projects, None, None, mode, "WarningPushEvent", ".", "*",
+                        False, True, 0, 10, regex=False, timeout_seconds=0.02,
+                    )
+
+    def test_batch_search_isolates_timed_out_subquery(self):
+        origin = "https://batch-timeout.example"
+        owner = OwnerAuth(self.state / "owner.sqlite3", origin, "fixture")
+        with owner.tx() as db:
+            tok = owner.issue(db, "test-client")
+        cid = owner.connection_id(digest(tok.refresh_token))
+        app = build_app(self.state, 48792, origin, nonce="nonce-bt", plugins=[])
+
+        with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+            reply = dispatch({
+                "v": 1,
+                "op": "policy.save",
+                "projectId": "demo",
+                "revision": 0,
+                "policy": {
+                    "connectionId": cid,
+                    "read": "allow",
+                    "write": "deny",
+                    "delete": "deny",
+                    "command": "deny",
+                    "push": "deny",
+                    "power": "deny",
+                    "tasks": {},
+                    "plugins": {},
+                },
+            }, self.state)
+        self.assertTrue(reply["ok"], reply)
+
+        from gemini_bridge import project_tree
+
+        orig_search = project_tree.search
+
+        def _selective_search(*args, **kwargs):
+            query_val = args[4] if len(args) > 4 else kwargs.get("query")
+            if query_val == "SLOW_QUERY":
+                raise ValueError("Search timed out; narrow the under path, glob, or query.")
+            return orig_search(*args, **kwargs)
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=origin,
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                with patch("gemini_bridge.project_tree.search", side_effect=_selective_search):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "batch_search",
+                            "arguments": {
+                                "queries": [
+                                    {"query": "WarningPushEvent", "mode": "text"},
+                                    {"query": "SLOW_QUERY", "mode": "text"},
+                                ],
+                            },
+                        },
+                    })
+                self.assertEqual(resp.status_code, 200)
+                res = resp.json()["result"]
+                self.assertFalse(res["isError"], res)
+                data = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+                self.assertTrue(data["results"][0]["ok"])
+                self.assertGreaterEqual(len(data["results"][0]["matches"]), 1)
+                self.assertFalse(data["results"][1]["ok"])
+                self.assertIn("timed out", data["results"][1]["error"])
+
+        asyncio.run(exercise())
+
+    def test_multirepo_parent_checkouts_and_nested_git_read(self):
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("git binary not installed")
+
+        with tempfile.TemporaryDirectory() as tmp_state_dir, tempfile.TemporaryDirectory(dir=self.repo_root) as tmp_ws_dir:
+            state = Path(tmp_state_dir)
+            ws = Path(tmp_ws_dir) / "workspace"
+            ws.mkdir()
+            (ws / "docs").mkdir()
+            (ws / "docs" / "readme.md").write_text("# Docs\n", encoding="utf-8")
+            subrepo = ws / "subrepo"
+            subrepo.mkdir()
+            subprocess.run([git_bin, "init", "-q", str(subrepo)], check=True)
+            (subrepo / "hello.txt").write_text("hi\n", encoding="utf-8")
+
+            save_ui_lang_pref(state, "zh-CN")
+            (state / "projects.json").write_text(
+                json.dumps({
+                    "default": "ws",
+                    "projects": {"ws": {"root": str(ws), "tasks": {}, "instructions": []}},
+                }),
+                encoding="utf-8",
+            )
+            projects = Projects(state / "projects.json", None if os.name == "nt" else Path("/"), state)
+            self.assertEqual(projects.checkouts(ws), {})
+
+            origin = "https://multirepo.example"
+            owner = OwnerAuth(state / "owner.sqlite3", origin, "fixture")
+            with owner.tx() as db:
+                tok = owner.issue(db, "test-client")
+            cid = owner.connection_id(digest(tok.refresh_token))
+            app = build_app(state, 48793, origin, nonce="nonce-mr", plugins=[])
+
+            with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+                reply = dispatch({
+                    "v": 1,
+                    "op": "policy.save",
+                    "projectId": "ws",
+                    "revision": 0,
+                    "policy": {
+                        "connectionId": cid,
+                        "read": "allow",
+                        "write": "deny",
+                        "delete": "deny",
+                        "command": "deny",
+                        "push": "deny",
+                        "power": "deny",
+                        "tasks": {},
+                        "plugins": {},
+                    },
+                }, state)
+            self.assertTrue(reply["ok"], reply)
+
+            async def exercise():
+                async with app.router.lifespan_context(app), httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url=origin,
+                    headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+                ) as client:
+                    resp_ok = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "git_read", "arguments": {"repo_path": "subrepo", "action": "status"}},
+                    })
+                    self.assertEqual(resp_ok.status_code, 200)
+                    res_ok = resp_ok.json()["result"]
+                    self.assertFalse(res_ok["isError"], res_ok)
+                    ok_data = res_ok.get("structuredContent") or json.loads(res_ok["content"][0]["text"])
+                    self.assertEqual(ok_data["exit_code"], 0)
+                    self.assertIn("hello.txt", ok_data["stdout"])
+
+                    resp_deny = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "git_read", "arguments": {"repo_path": "docs", "action": "status"}},
+                    })
+                    self.assertEqual(resp_deny.status_code, 200)
+                    res_deny = resp_deny.json()["result"]
+                    self.assertTrue(res_deny["isError"], res_deny)
+
+            asyncio.run(exercise())
 
 
 if __name__ == "__main__":

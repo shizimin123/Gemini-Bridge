@@ -77,7 +77,7 @@ class Projects:
 
     def checkouts(self, main):
         result = {}
-        if not find_git():
+        if not find_git() or not (main / ".git").exists():
             return result
         for record in git(main, "worktree", "list", "--porcelain", "-z").split(b"\x00\x00"):
             parts = record.split(b"\0")
