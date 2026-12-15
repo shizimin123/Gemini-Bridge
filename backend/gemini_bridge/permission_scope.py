@@ -235,15 +235,29 @@ def scoped_git(a, checkout, projects, *, directory=None):
         action = a["action"]
         if action in _REDUNDANT_GIT_LIST_FLAGS:
             allowed_list_flags = _REDUNDANT_GIT_LIST_FLAGS[action]
-            if flags and any(x not in allowed_list_flags for x in flags):
-                raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+            bad = [x for x in flags if x not in allowed_list_flags]
+            if bad:
+                raise PermissionError(
+                    t("approval.scope.git_inspection_args_detail", directory=directory, arg=", ".join(bad))
+                )
             return ("read",), paths
 
         allowed = {
             "--short",
+            "-b",
+            "-sb",
+            "-bs",
             "--branch",
             "--porcelain",
             "--porcelain=v1",
+            "--porcelain=v2",
+            "-u",
+            "-uno",
+            "-unormal",
+            "-uall",
+            "--untracked-files=no",
+            "--untracked-files=normal",
+            "--untracked-files=all",
             "--stat",
             "--shortstat",
             "--numstat",
@@ -261,6 +275,13 @@ def scoped_git(a, checkout, projects, *, directory=None):
             "--verify",
             "--no-patch",
             "-s",
+            "-v",
+            "-vv",
+            "--no-renames",
+            "--find-renames",
+            "--ignore-space-change",
+            "--ignore-all-space",
+            "-w",
             "--no-merges",
             "--merges",
             "--first-parent",
@@ -282,7 +303,10 @@ def scoped_git(a, checkout, projects, *, directory=None):
             if action == "log":
                 if x in _GIT_LOG_INT_FLAGS:
                     if i + 1 >= len(flags) or not re.fullmatch(r"[0-9]{1,4}", flags[i + 1]):
-                        raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+                        bad_arg = x if i + 1 >= len(flags) else f"{x} {flags[i + 1]}"
+                        raise PermissionError(
+                            t("approval.scope.git_inspection_args_detail", directory=directory, arg=bad_arg)
+                        )
                     i += 2
                     continue
                 if re.fullmatch(r"(?:--max-count=|--skip=|-n)[0-9]{1,4}", x):
@@ -293,7 +317,9 @@ def scoped_git(a, checkout, projects, *, directory=None):
                     prefix = key + "="
                     if x.startswith(prefix):
                         if not _valid_git_filter_value(x[len(prefix):]):
-                            raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+                            raise PermissionError(
+                                t("approval.scope.git_inspection_args_detail", directory=directory, arg=x)
+                            )
                         matched_eq = True
                         break
                 if matched_eq:
@@ -305,14 +331,17 @@ def scoped_git(a, checkout, projects, *, directory=None):
                         or flags[i + 1].startswith("-")
                         or not _valid_git_filter_value(flags[i + 1])
                     ):
-                        raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+                        bad_arg = x if i + 1 >= len(flags) else f"{x} {flags[i + 1]}"
+                        raise PermissionError(
+                            t("approval.scope.git_inspection_args_detail", directory=directory, arg=bad_arg)
+                        )
                     i += 2
                     continue
 
             if x in allowed or re.fullmatch(r"-[1-9][0-9]{0,3}", x) or ref(x):
                 i += 1
                 continue
-            raise PermissionError(t("approval.scope.git_inspection_args", directory=directory))
+            raise PermissionError(t("approval.scope.git_inspection_args_detail", directory=directory, arg=x))
         return ("read",), paths
 
     sub = a["subcommand"]
@@ -344,7 +373,11 @@ def scoped_git(a, checkout, projects, *, directory=None):
         and ref(args[0])
     ):
         return ("write", "delete"), paths
-    raise PermissionError(t("approval.scope.git_unsupported", directory=directory))
+    raw_preview = " ".join(" ".join(str(x) for x in args[:4]).split())
+    arg_preview = (raw_preview[:57] + "...") if len(raw_preview) > 60 else (raw_preview or "(no args)")
+    raise PermissionError(
+        t("approval.scope.git_unsupported_detail", directory=directory, subcommand=sub, args=arg_preview)
+    )
 
 
 class Resolver:

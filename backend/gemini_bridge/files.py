@@ -406,11 +406,46 @@ def add_file_tools(
             return {"results": results}
 
     @mcp.tool(annotations=mutating)
-    def create_directory(path: str) -> str:
-        """Create a single local directory; its parent must already exist."""
+    def create_directory(path: str, parents: bool = False) -> str:
+        """Create a local directory; set parents=true to recursively create missing parent directories within the allowed root (like mkdir -p)."""
         folder = get_path(path)
-        with pin_parents(folder):
-            folder.mkdir(mode=0o700)
+        if not parents:
+            with pin_parents(folder):
+                folder.mkdir(mode=0o700)
+            return str(folder)
+
+        allowed_root = None if (os.name == "nt" and root == Path("/")) else root
+        missing: list[Path] = []
+        cur = folder
+        while cur != cur.parent and not cur.exists() and not cur.is_symlink():
+            if (allowed_root is not None and not cur.is_relative_to(allowed_root)) or any(
+                cur.is_relative_to(x) for x in blocked
+            ):
+                raise PermissionError("This path is outside the allowed filesystem.")
+            missing.append(cur)
+            cur = cur.parent
+
+        if not missing:
+            if os.name == "nt":
+                with pin_parents(folder, include_leaf=True):
+                    pass
+            elif folder.is_symlink():
+                raise PermissionError("Links and junctions are outside the file tool boundary.")
+            elif not folder.is_dir():
+                raise FileExistsError(f"Path already exists and is not a directory: {folder}")
+            return str(folder)
+
+        for step in reversed(missing):
+            with pin_parents(step):
+                try:
+                    step.mkdir(mode=0o700)
+                except FileExistsError:
+                    if os.name == "nt":
+                        check_reparse(step)
+                    if step.is_symlink():
+                        raise PermissionError("Links and junctions are outside the file tool boundary.")
+                    if not step.is_dir():
+                        raise
         return str(folder)
 
     @mcp.tool(annotations=mutating)

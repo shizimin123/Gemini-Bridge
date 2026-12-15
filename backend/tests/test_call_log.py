@@ -10,6 +10,7 @@ from unittest.mock import patch
 import httpx
 
 from gemini_bridge.call_log import (
+    _FileFormatter,
     _display_width,
     _format_elapsed,
     _pad_display,
@@ -164,6 +165,97 @@ class CallLogTests(unittest.TestCase):
         self.assertEqual(batch_err_status, "succeeded")
         self.assertIn("成功 0/2 个查询，共命中 0 处", batch_err_summary)
         self.assertIn("失败 2: Search timed out", batch_err_summary)
+
+    def test_multiline_git_exec_is_compacted_to_single_line(self):
+        args = {
+            "repo_path": "szxy-campus-security",
+            "subcommand": "commit",
+            "args": ["-m", "feat(security): title\n\n- bullet one\r\n- bullet two"],
+        }
+        summary = summarize_args("git_exec", args, short_path=False)
+        self.assertNotIn("\n", summary)
+        self.assertNotIn("\r", summary)
+        self.assertIn("feat(security): title - bullet one", summary)
+
+        formatter = _FileFormatter()
+        record = logging.LogRecord(
+            name="gemini_bridge.calls",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="",
+            args=(),
+            exc_info=None,
+        )
+        record.call_event = {
+            "kind": "mcp_start",
+            "tool": "git_exec",
+            "conn": "38064bde",
+            "chat": "/app/chat1",
+            "arguments": args,
+        }
+        formatted = formatter.format(record)
+        self.assertNotIn("\n", formatted)
+        self.assertNotIn("\r", formatted)
+        self.assertIn("[MCP ->] action=执行 Git 变更 / 推送 tool=git_exec", formatted)
+
+    def test_cancelled_command_prefers_cancelled_state_without_error_tail(self):
+        status, summary = summarize_result(
+            {
+                "job_id": "job-stop",
+                "state": "cancelled",
+                "exit_code": 1,
+                "stdout_tail": "=== STEP security-base: very long maven output ===",
+                "stderr_tail": "cancelled noise",
+            },
+            tool_name="stop_command",
+        )
+        self.assertEqual(status, "cancelled")
+        self.assertEqual(summary, "job=job-stop exit=1")
+        self.assertNotIn("STEP security-base", summary)
+        self.assertNotIn("cancelled noise", summary)
+
+        fail_status, fail_summary = summarize_result(
+            {
+                "job_id": "job-fail",
+                "state": "failed",
+                "exit_code": 1,
+                "stdout_tail": "fatal error tail",
+            },
+            tool_name="run_command",
+        )
+        self.assertEqual(fail_status, "failed")
+        self.assertIn("fatal error tail", fail_summary)
+
+    def test_duplicate_basenames_disambiguated_in_batch_summaries(self):
+        arg_summary = summarize_args("read_project_files", {
+            "files": [
+                {"path": "mod-a/pom.xml"},
+                {"path": "mod-b/pom.xml"},
+                {"path": "README.md"},
+            ]
+        })
+        self.assertEqual(arg_summary, "3 个文件 (mod-a/pom.xml, mod-b/pom.xml, README.md)")
+
+        res_status, res_summary = summarize_result(
+            {
+                "results": [
+                    {"ok": True, "requested_path": "mod-a/pom.xml"},
+                    {"ok": True, "requested_path": "mod-b/pom.xml"},
+                ]
+            },
+            tool_name="read_project_files",
+        )
+        self.assertEqual(res_status, "succeeded")
+        self.assertEqual(res_summary, "成功 2/2 个文件 (mod-a/pom.xml, mod-b/pom.xml)")
+
+        unique_summary = summarize_args("patch_project_files", {
+            "files": [
+                {"path": "src/a/Alpha.java"},
+                {"path": "src/b/Beta.java"},
+            ]
+        })
+        self.assertEqual(unique_summary, "2 个文件 (Alpha.java, Beta.java)")
 
     def test_rotating_file_handler_rotates_within_backup_limit(self):
         with tempfile.TemporaryDirectory() as tmp:

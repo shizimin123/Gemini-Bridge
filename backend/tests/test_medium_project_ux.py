@@ -644,6 +644,132 @@ class MediumProjectUXTests(unittest.TestCase):
             "rg_threads": project_tree.BATCH_RG_THREADS,
         }])
 
+    def test_git_status_sb_allowed_and_commit_amend_rejected_with_detail(self):
+        from gemini_bridge.permission_scope import scoped_git
+
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("git binary not installed")
+
+        repo = self.ws_root / "git-detail"
+        repo.mkdir()
+        subprocess.run([git_bin, "init", "-q", str(repo)], check=True)
+        subprocess.run([git_bin, "-C", str(repo), "config", "user.name", "Tester"], check=True)
+        subprocess.run([git_bin, "-C", str(repo), "config", "user.email", "tester@example.invalid"], check=True)
+        (repo / "a.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run([git_bin, "-C", str(repo), "add", "a.txt"], check=True)
+        subprocess.run([git_bin, "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "gd", "projects": {"gd": {"root": str(repo), "tasks": {}, "instructions": []}}}),
+            encoding="utf-8",
+        )
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+
+        # Scheme B: commit --amend remains denied and explains the exact restriction.
+        with self.assertRaises(PermissionError) as amend_ctx:
+            scoped_git(
+                {"repo_path": ".", "subcommand": "commit", "args": ["--amend", "-m", "msg"]},
+                repo,
+                projects,
+                directory=self.state,
+            )
+        amend_msg = str(amend_ctx.exception)
+        self.assertIn("commit", amend_msg)
+        self.assertIn("--amend", amend_msg)
+        self.assertIn("['-m', '<message>']", amend_msg)
+
+        # Illegal inspection arg error mentions the exact rejected arg.
+        with self.assertRaises(PermissionError) as inspect_ctx:
+            scoped_git(
+                {"repo_path": ".", "action": "branches", "args": ["-D", "main"]},
+                repo,
+                projects,
+                directory=self.state,
+            )
+        self.assertIn("-D", str(inspect_ctx.exception))
+
+        tok, app = self._init_project_env(
+            {"gd": {"root": str(repo), "tasks": {}, "instructions": []}},
+            "gd",
+            origin="https://ux-git-sb.example",
+            port=48799,
+        )
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://ux-git-sb.example",
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                for action, args in (
+                    ("status", ["-sb"]),
+                    ("status", ["-b", "-s"]),
+                    ("status", ["-bs"]),
+                    ("status", ["-uno"]),
+                    ("status", ["--untracked-files=no"]),
+                    ("status", ["--porcelain=v2"]),
+                    ("diff", ["-w"]),
+                ):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "git_read", "arguments": {"repo_path": ".", "action": action, "args": args}},
+                    })
+                    self.assertEqual(resp.status_code, 200)
+                    res = resp.json()["result"]
+                    self.assertFalse(res["isError"], (action, args, res))
+                    data = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+                    self.assertEqual(data["exit_code"], 0)
+
+                bad_resp = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "git_read", "arguments": {"repo_path": ".", "action": "log", "args": ["--exec=calc"]}},
+                })
+                bad_res = bad_resp.json()["result"]
+                self.assertTrue(bad_res["isError"])
+                self.assertIn("--exec=calc", bad_res["content"][0]["text"])
+
+        asyncio.run(exercise())
+
+    def test_create_directory_parents_recursive_and_safety(self):
+        from gemini_bridge.files import add_file_tools
+        from gemini_bridge.permission_engine import ProtectedMCP
+
+        proj = self.ws_root / "mkdir-proj"
+        proj.mkdir()
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "mp", "projects": {"mp": {"root": str(proj), "tasks": {}, "instructions": []}}}),
+            encoding="utf-8",
+        )
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+        mcp = ProtectedMCP("mkdir-test")
+        add_file_tools(mcp, None if os.name == "nt" else Path("/"), self.state, projects=projects)
+        fn = mcp._tool_manager.get_tool("create_directory").fn
+
+        # parents=False keeps single-level behavior
+        with self.assertRaises(FileNotFoundError):
+            fn("nested/a/b")
+
+        created = fn("nested/a/b", parents=True)
+        self.assertEqual(Path(created), (proj / "nested" / "a" / "b").resolve())
+        self.assertTrue((proj / "nested" / "a" / "b").is_dir())
+
+        # parents=True is idempotent on existing directory; parents=False still raises FileExistsError
+        self.assertEqual(fn("nested/a/b", parents=True), created)
+        with self.assertRaises(FileExistsError):
+            fn("nested/a/b", parents=False)
+
+        # Rejects existing regular file even when parents=True
+        (proj / "plain.txt").write_text("x", encoding="utf-8")
+        with self.assertRaises((PermissionError, FileExistsError, OSError)):
+            fn("plain.txt", parents=True)
+        with self.assertRaises((PermissionError, NotADirectoryError, OSError)):
+            fn("plain.txt/sub", parents=True)
+
 
 if __name__ == "__main__":
     unittest.main()

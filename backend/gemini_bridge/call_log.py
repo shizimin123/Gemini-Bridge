@@ -180,6 +180,23 @@ def _path_basename(raw_path: str) -> str:
     return norm.rsplit("/", 1)[-1] if "/" in norm else norm
 
 
+def _distinct_short_names(paths: list[str]) -> list[str]:
+    """Use basename when unique within the batch, falling back to parent/basename on collisions."""
+    basenames = [_path_basename(p) for p in paths]
+    counts: dict[str, int] = {}
+    for base in basenames:
+        if base:
+            counts[base] = counts.get(base, 0) + 1
+    out: list[str] = []
+    for raw, base in zip(paths, basenames):
+        if counts.get(base, 0) > 1:
+            parts = [seg for seg in str(raw or "").replace("\\", "/").strip("/").split("/") if seg]
+            out.append(f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else base)
+        else:
+            out.append(base)
+    return out
+
+
 def _display_path(raw_path: str, *, short_path: bool) -> str:
     return _shorten_path(raw_path) if short_path else str(raw_path or "")
 
@@ -280,14 +297,16 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
 
     if name in ("read_project_files", "patch_project_files", "write_project_files"):
         items = args.get("files") if isinstance(args.get("files"), list) else []
-        names = [_path_basename(item.get("path", "")) for item in items if isinstance(item, dict) and item.get("path")]
+        raw_paths = [str(item.get("path", "")) for item in items if isinstance(item, dict) and item.get("path")]
+        names = [n for n in _distinct_short_names(raw_paths) if n]
         preview = ", ".join(names[:3]) + ("..." if len(names) > 3 else "")
         dry = " [dry_run]" if args.get("dry_run") else ""
         return f"{len(items)} 个文件 ({preview}){dry}" if preview else f"{len(items)} 个文件{dry}"
 
     if name == "file_outline":
         paths = args.get("paths") if isinstance(args.get("paths"), list) else []
-        names = [_path_basename(p) for p in paths if isinstance(p, str) and p]
+        raw_paths = [p for p in paths if isinstance(p, str) and p]
+        names = [n for n in _distinct_short_names(raw_paths) if n]
         preview = ", ".join(names[:3]) + ("..." if len(names) > 3 else "")
         return f"{len(paths)} 个文件 ({preview})" if preview else f"{len(paths)} 个文件"
 
@@ -336,7 +355,7 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
         sub = args.get("action") or args.get("subcommand") or ""
         extra = " ".join(str(x) for x in (args.get("args") or [])[:8])
         repo = _display_path(args.get("repo_path", "."), short_path=short_path)
-        cmd_part = f"git {sub} {extra}".strip()
+        cmd_part = _compact_text(f"git {sub} {extra}".strip())
         return f"{_truncate_str(cmd_part, 90)} ({repo})"
 
     if name == "file_access_scope":
@@ -449,8 +468,9 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
         err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
-        names = [_path_basename(r.get("requested_path") or r.get("path") or "") for r in ok_items[:2]]
-        preview = f" ({', '.join(n for n in names if n)}{'...' if len(ok_items) > 2 else ''})" if names else ""
+        all_names = _distinct_short_names([str(r.get("requested_path") or r.get("path") or "") for r in ok_items])
+        names = [n for n in all_names[:2] if n]
+        preview = f" ({', '.join(names)}{'...' if len(ok_items) > 2 else ''})" if names else ""
         return f"成功 {len(ok_items)}/{len(results)} 个文件{preview}{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "write_project_files" and "results" in data:
@@ -478,7 +498,7 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
             parts.append(f"job={data['job_id']}")
         if data.get("exit_code") is not None:
             parts.append(f"exit={data['exit_code']}")
-        if data.get("exit_code") not in (None, 0):
+        if data.get("exit_code") not in (None, 0) and data.get("state") not in ("cancelled", "interrupted"):
             err_src = (
                 data.get("error_highlights")
                 or data.get("stderr_tail")
@@ -523,8 +543,10 @@ def summarize_result(
     state = data.get("state")
     if is_error:
         status = "failed"
-    elif data.get("timed_out"):
+    elif data.get("timed_out") or state == "timed_out":
         status = "timed_out"
+    elif state in ("cancelled", "interrupted"):
+        status = state
     elif data.get("exit_code") not in (None, 0):
         status = "failed"
     elif isinstance(state, str) and state:
@@ -630,7 +652,7 @@ class _FileFormatter(logging.Formatter):
     def __init__(self):
         super().__init__(datefmt="%Y-%m-%d %H:%M:%S")
 
-    def format(self, record: logging.LogRecord) -> str:
+    def _format_line(self, record: logging.LogRecord) -> str:
         ts = self.formatTime(record, self.datefmt)
         event = getattr(record, "call_event", None)
         if not isinstance(event, dict):
@@ -675,6 +697,10 @@ class _FileFormatter(logging.Formatter):
             )
 
         return f"{ts} {record.getMessage()}"
+
+    def format(self, record: logging.LogRecord) -> str:
+        # Keep every log entry strictly single-line so multiline tool args never split records.
+        return self._format_line(record).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
 
 
 def _status_style(status: str) -> tuple[str, str]:
