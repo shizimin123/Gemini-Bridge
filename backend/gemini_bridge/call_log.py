@@ -363,6 +363,18 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
     return _format_kv_args(args, short_path=short_path)
 
 
+def _format_batch_error_suffix(err_items: list[dict]) -> str:
+    if not err_items:
+        return ""
+    first_err = next(
+        (str(r.get("error") or "").strip() for r in err_items if str(r.get("error") or "").strip()),
+        "",
+    )
+    if not first_err:
+        return ""
+    return f" (失败 {len(err_items)}: {_truncate_str(_compact_text(first_err), 80)})"
+
+
 def _extract_content_summary(content, *, max_str: int) -> tuple[str, dict | None]:
     if not content:
         return "", None
@@ -407,14 +419,16 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
     if tool_name == "file_outline" and "results" in data:
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
+        err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
         sym_total = sum(len(r.get("symbols") or []) for r in ok_items)
-        return f"成功 {len(ok_items)}/{len(results)} 个文件，共 {sym_total} 个符号"
+        return f"成功 {len(ok_items)}/{len(results)} 个文件，共 {sym_total} 个符号{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "batch_search" and "results" in data:
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
+        err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
         hit_total = sum(len(r.get("matches") or []) for r in ok_items)
-        return f"成功 {len(ok_items)}/{len(results)} 个查询，共命中 {hit_total} 处"
+        return f"成功 {len(ok_items)}/{len(results)} 个查询，共命中 {hit_total} 处{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "search_files" and "matches" in data:
         matches = data.get("matches") if isinstance(data.get("matches"), list) else []
@@ -434,9 +448,10 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
     if tool_name == "read_project_files" and "results" in data:
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
+        err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
         names = [_path_basename(r.get("requested_path") or r.get("path") or "") for r in ok_items[:2]]
         preview = f" ({', '.join(n for n in names if n)}{'...' if len(ok_items) > 2 else ''})" if names else ""
-        return f"成功 {len(ok_items)}/{len(results)} 个文件{preview}"
+        return f"成功 {len(ok_items)}/{len(results)} 个文件{preview}{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "write_project_files" and "results" in data:
         results = data.get("results") if isinstance(data.get("results"), list) else []
@@ -463,9 +478,15 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
             parts.append(f"job={data['job_id']}")
         if data.get("exit_code") is not None:
             parts.append(f"exit={data['exit_code']}")
-        if data.get("exit_code") not in (None, 0) and isinstance(data.get("stderr"), str) and data["stderr"].strip():
-            first_err = _truncate_str(_compact_text(data["stderr"]), 120)
-            parts.append(first_err)
+        if data.get("exit_code") not in (None, 0):
+            err_src = (
+                data.get("error_highlights")
+                or data.get("stderr_tail")
+                or data.get("stderr")
+                or data.get("stdout_tail")
+            )
+            if isinstance(err_src, str) and err_src.strip():
+                parts.append(_truncate_str(_compact_text(err_src), 120))
         return " ".join(parts)
 
     filtered = {k: v for k, v in data.items() if k not in _NOISE_RESULT_KEYS}

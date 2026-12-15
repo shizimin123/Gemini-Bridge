@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
@@ -508,6 +509,140 @@ class MediumProjectUXTests(unittest.TestCase):
                     self.assertTrue(denied["isError"], (bad_action, bad_args, denied))
 
         asyncio.run(exercise())
+
+    def test_denied_project_action_mentions_project_and_missing_permission(self):
+        proj = self.ws_root / "szxy-denied"
+        proj.mkdir()
+        (proj / "readme.txt").write_text("hello\n", encoding="utf-8")
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "szxy", "projects": {"szxy": {"root": str(proj), "tasks": {}, "instructions": []}}}),
+            encoding="utf-8",
+        )
+        owner = OwnerAuth(self.state / "owner.sqlite3", "https://ux-deny.example", "fixture")
+        with owner.tx() as db:
+            tok = owner.issue(db, "test-client")
+        cid = owner.connection_id(digest(tok.refresh_token))
+        app = build_app(self.state, 48797, "https://ux-deny.example", nonce="nonce-deny", plugins=[])
+
+        with patch("gemini_bridge.native_host.health", return_value=("https://ux-deny.example", {})):
+            reply = dispatch({
+                "v": 1,
+                "op": "policy.save",
+                "projectId": "szxy",
+                "revision": 0,
+                "policy": {
+                    "connectionId": cid,
+                    "read": "deny",
+                    "write": "deny",
+                    "delete": "deny",
+                    "command": "allow",
+                    "push": "deny",
+                    "power": "deny",
+                    "tasks": {},
+                    "plugins": {},
+                },
+            }, self.state)
+        self.assertTrue(reply["ok"], reply)
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://ux-deny.example",
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                for tool_name, arguments in (
+                    ("file_access_scope", {}),
+                    ("read_lines", {"path": "readme.txt"}),
+                ):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": arguments},
+                    })
+                    self.assertEqual(resp.status_code, 200)
+                    res = resp.json()["result"]
+                    self.assertTrue(res["isError"], res)
+                    err_text = res["content"][0]["text"]
+                    self.assertIn("szxy", err_text)
+                    self.assertIn("读取 (read)", err_text)
+
+        asyncio.run(exercise())
+
+    def test_batch_search_passes_bounded_rg_threads_and_timeout(self):
+        from gemini_bridge import project_tree
+
+        proj = self.ws_root / "rg-threads-proj"
+        proj.mkdir()
+        (proj / "Sample.java").write_text("class Sample {}\n", encoding="utf-8")
+        (self.state / "projects.json").write_text(
+            json.dumps({"default": "rgp", "projects": {"rgp": {"root": str(proj), "tasks": {}, "instructions": []}}}),
+            encoding="utf-8",
+        )
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+
+        recorded_cmds: list[list[str]] = []
+
+        class _ImmediateRgProc:
+            def __init__(self, cmd, *args, **kwargs):
+                recorded_cmds.append(list(cmd))
+                self.stdout = io.BytesIO(b"")
+                self.stderr = None
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        with (
+            patch("gemini_bridge.project_tree.find_rg", return_value="rg"),
+            patch("gemini_bridge.project_tree.subprocess.Popen", side_effect=_ImmediateRgProc),
+        ):
+            project_tree.search(projects, None, None, "text", "Sample", ".", "*", False, False, 0, 10, rg_threads=4)
+        self.assertEqual(len(recorded_cmds), 1)
+        idx = recorded_cmds[0].index("--threads")
+        self.assertEqual(recorded_cmds[0][idx + 1], "4")
+
+        tok, app = self._init_project_env(
+            {"rgp": {"root": str(proj), "tasks": {}, "instructions": []}},
+            "rgp",
+            origin="https://ux-rgthreads.example",
+            port=48798,
+        )
+        seen_calls: list[dict] = []
+
+        def spy_search(*args, **kwargs):
+            seen_calls.append({"timeout_seconds": kwargs.get("timeout_seconds"), "rg_threads": kwargs.get("rg_threads")})
+            return {"matches": [], "next_offset": None}
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://ux-rgthreads.example",
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                with patch("gemini_bridge.project_tree.search", side_effect=spy_search):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "batch_search", "arguments": {"queries": [{"query": "Sample"}]}},
+                    })
+                self.assertEqual(resp.status_code, 200)
+                self.assertFalse(resp.json()["result"]["isError"])
+
+        asyncio.run(exercise())
+        self.assertEqual(seen_calls, [{
+            "timeout_seconds": project_tree.BATCH_QUERY_TIMEOUT,
+            "rg_threads": project_tree.BATCH_RG_THREADS,
+        }])
 
 
 if __name__ == "__main__":

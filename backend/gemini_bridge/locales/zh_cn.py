@@ -192,6 +192,7 @@ MESSAGES = {
     "permission.owner_denied": "用户拒绝了此请求。",
     "permission.policy_changed_retry": "权限策略已变更，请重新发起请求。",
     "permission.project_action_denied": "此连接没有执行该项目操作的权限。",
+    "permission.project_action_denied_detail": "项目 \"{project}\" 未开启「{permissions}」权限，请在 Gemini Bridge 扩展中开启后再重试。",
     "permission.project_permissions_changed": "项目权限已变更。",
     "permission.service_interrupted": "服务在执行中断开，结果未知。",
     "permission.session_changed_abort": "会话权限已变更，本次操作已中止。",

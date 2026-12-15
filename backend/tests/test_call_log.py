@@ -136,6 +136,35 @@ class CallLogTests(unittest.TestCase):
         self.assertIn("exit=1", summary)
         self.assertIn("boom", summary)
 
+        cmd_status, cmd_summary = summarize_result(
+            {"job_id": "job1", "exit_code": 1, "stderr_tail": "FileNotFoundError: missing.py", "error_highlights": ""},
+            tool_name="run_command",
+        )
+        self.assertEqual(cmd_status, "failed")
+        self.assertIn("job=job1", cmd_summary)
+        self.assertIn("FileNotFoundError: missing.py", cmd_summary)
+
+        hi_status, hi_summary = summarize_result(
+            {"job_id": "job2", "exit_code": 1, "error_highlights": "L12: AssertionError: bad", "stderr_tail": "tail noise"},
+            tool_name="run_command",
+        )
+        self.assertEqual(hi_status, "failed")
+        self.assertIn("AssertionError: bad", hi_summary)
+
+        batch_ok_status, batch_ok_summary = summarize_result(
+            {"results": [{"ok": True, "matches": [{"path": "a.py"}]}, {"ok": True, "matches": []}]},
+            tool_name="batch_search",
+        )
+        self.assertEqual((batch_ok_status, batch_ok_summary), ("succeeded", "成功 2/2 个查询，共命中 1 处"))
+
+        batch_err_status, batch_err_summary = summarize_result(
+            {"results": [{"ok": False, "error": "Search timed out; narrow the under path"}, {"ok": False, "error": "other"}]},
+            tool_name="batch_search",
+        )
+        self.assertEqual(batch_err_status, "succeeded")
+        self.assertIn("成功 0/2 个查询，共命中 0 处", batch_err_summary)
+        self.assertIn("失败 2: Search timed out", batch_err_summary)
+
     def test_rotating_file_handler_rotates_within_backup_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_path = Path(tmp) / "logs" / "bridge.log"

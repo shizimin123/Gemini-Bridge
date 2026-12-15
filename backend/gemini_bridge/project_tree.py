@@ -166,7 +166,9 @@ def files_under(projects, checkout, folder, ignored=False, check_deadline=None):
 
 REGEX_SEARCH_TIMEOUT = 5.0
 TEXT_RG_TIMEOUT = 15.0
-BATCH_QUERY_TIMEOUT = 12.0
+BATCH_QUERY_TIMEOUT = 20.0
+BATCH_CONCURRENCY = 2
+BATCH_RG_THREADS = 4
 MAX_REGEX_LINE_CHARS = 32_768
 
 
@@ -278,6 +280,7 @@ def _search_name_with_rg(
     regex: bool,
     *,
     timeout_seconds: float | None = None,
+    rg_threads: int | None = None,
 ):
     if not folder.is_dir():
         raise ValueError("Search scope must be a directory.")
@@ -292,6 +295,8 @@ def _search_name_with_rg(
         "--glob",
         "!.git/**",
     ]
+    if rg_threads is not None and rg_threads > 0:
+        cmd.extend(["--threads", str(rg_threads)])
     cmd.extend(_rg_glob_args(checkout, folder, filt, case_sensitive))
     if include_ignored:
         cmd.append("--no-ignore")
@@ -401,6 +406,7 @@ def _search_text_with_rg(
     group_by_file: bool,
     *,
     timeout_seconds: float | None = None,
+    rg_threads: int | None = None,
 ):
     if not folder.is_dir():
         raise ValueError("Search scope must be a directory.")
@@ -420,6 +426,8 @@ def _search_text_with_rg(
         "--glob",
         "!.git/**",
     ]
+    if rg_threads is not None and rg_threads > 0:
+        cmd.extend(["--threads", str(rg_threads)])
     cmd.extend(_rg_glob_args(checkout, folder, filt, case_sensitive))
     if include_ignored:
         cmd.append("--no-ignore")
@@ -851,7 +859,8 @@ def _search_single_file(
 
 
 def search(projects, project, worktree, mode, query, under, glob, case_sensitive, include_ignored, offset, limit,
-           regex=False, group_by_file=False, context_lines: int = 0, *, timeout_seconds: float | None = None):
+           regex=False, group_by_file=False, context_lines: int = 0, *, timeout_seconds: float | None = None,
+           rg_threads: int | None = None):
     _, _, checkout = projects.select(project, worktree)
     folder = checked_path(projects, checkout, under)
     needle = query if case_sensitive else query.casefold()
@@ -888,6 +897,7 @@ def search(projects, project, worktree, mode, query, under, glob, case_sensitive
                     rg_bin, projects, checkout, folder, query, filt,
                     case_sensitive, include_ignored, offset, limit, regex, group_by_file,
                     timeout_seconds=timeout_seconds,
+                    rg_threads=rg_threads,
                 )
                 if not group_by_file and context_lines > 0:
                     _attach_context_lines(checkout, res["matches"], context_lines)
@@ -897,6 +907,7 @@ def search(projects, project, worktree, mode, query, under, glob, case_sensitive
                     rg_bin, projects, checkout, folder, query, filt, pattern,
                     case_sensitive, include_ignored, offset, limit, regex,
                     timeout_seconds=timeout_seconds,
+                    rg_threads=rg_threads,
                 )
         except _RgFallback:
             pass
@@ -1030,7 +1041,7 @@ def add_search(mcp, projects):
     ) -> dict:
         """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–5), and limit. Returns per-query matches without failing the whole batch on one invalid pattern."""
         _, _, checkout = projects.select(project, worktree)
-        sem = asyncio.Semaphore(4)
+        sem = asyncio.Semaphore(BATCH_CONCURRENCY)
 
         async def run_one(item: SearchQuery) -> dict:
             async with sem:
@@ -1052,6 +1063,7 @@ def add_search(mcp, projects):
                         item.group_by_file,
                         item.context_lines,
                         timeout_seconds=BATCH_QUERY_TIMEOUT,
+                        rg_threads=BATCH_RG_THREADS,
                     )
                     return {
                         "ok": True,

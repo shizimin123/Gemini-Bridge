@@ -192,6 +192,7 @@ MESSAGES = {
     "permission.owner_denied": "Owner denied this request.",
     "permission.policy_changed_retry": "Policy changed. Submit a fresh request.",
     "permission.project_action_denied": "Connection lacks permission for this project action.",
+    "permission.project_action_denied_detail": "Project \"{project}\" does not have \"{permissions}\" permission enabled. Enable it in Gemini Bridge and retry.",
     "permission.project_permissions_changed": "Project permissions changed.",
     "permission.service_interrupted": "The service stopped during execution. The result is unknown.",
     "permission.session_changed_abort": "Chat permissions changed. This operation was stopped.",

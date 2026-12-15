@@ -25,6 +25,32 @@ logger = logging.getLogger(__name__)
 executing_job = contextvars.ContextVar("bridge_executing_job", default=None)
 _ACTIVE_APPROVAL_STATES = ("pending", "approved", "running")
 _MAX_APPROVAL_WAIT_SECONDS = 45.0
+_PERM_ZH_LABELS = {
+    "read": "读取 (read)",
+    "write": "写入 (write)",
+    "delete": "删除 (delete)",
+    "command": "命令 (command)",
+    "push": "推送 (push)",
+    "power": "电源 (power)",
+}
+
+
+def _denied_permission_labels(scope, policy, *, lang: str) -> list[str]:
+    is_zh = str(lang).lower().startswith("zh")
+    denied: list[str] = []
+    for p in scope.permissions:
+        if p.startswith("task:"):
+            perm_mode = policy.get("tasks", {}).get(p[5:], "deny")
+            label = f"任务:{p[5:]}" if is_zh else p
+        elif p.startswith("plugin:"):
+            perm_mode = policy.get("plugins", {}).get(p[7:], "deny")
+            label = f"插件:{p[7:]}" if is_zh else p
+        else:
+            perm_mode = policy.get(p, "deny")
+            label = _PERM_ZH_LABELS.get(p, p) if is_zh else p
+        if perm_mode == "deny" and label not in denied:
+            denied.append(label)
+    return denied
 
 
 def resolve_approval_wait_seconds(explicit: float | None = None) -> float:
@@ -363,7 +389,19 @@ class Permissions:
                 summary = session_deny_reason or self._activity_summary(name, a, scope, lang=lang)
                 self.store.event(db, None, cid, scope.project, name, "denied", summary)
         if mode == "deny":
-            raise PermissionError(session_deny_reason or t("permission.project_action_denied", lang=lang))
+            if session_deny_reason:
+                raise PermissionError(session_deny_reason)
+            denied_labels = _denied_permission_labels(scope, policy, lang=lang)
+            if denied_labels and scope.project:
+                raise PermissionError(
+                    t(
+                        "permission.project_action_denied_detail",
+                        lang=lang,
+                        project=scope.project,
+                        permissions=", ".join(denied_labels),
+                    )
+                )
+            raise PermissionError(t("permission.project_action_denied", lang=lang))
         if mode == "ask":
             if len(json.dumps(a)) > 4 * 1024 * 1024:
                 raise ValueError(t("permission.approval_too_large", lang=lang))
