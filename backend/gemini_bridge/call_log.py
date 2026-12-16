@@ -180,20 +180,44 @@ def _path_basename(raw_path: str) -> str:
     return norm.rsplit("/", 1)[-1] if "/" in norm else norm
 
 
+def _norm_log_path(raw_path: str) -> str:
+    return str(raw_path or "").replace("\\", "/").strip("/")
+
+
 def _distinct_short_names(paths: list[str]) -> list[str]:
-    """Use basename when unique within the batch, falling back to parent/basename on collisions."""
+    """Use basename when unique among distinct paths, falling back to parent/basename on collisions."""
     basenames = [_path_basename(p) for p in paths]
-    counts: dict[str, int] = {}
-    for base in basenames:
+    unique_paths_by_base: dict[str, set[str]] = {}
+    for raw, base in zip(paths, basenames):
         if base:
-            counts[base] = counts.get(base, 0) + 1
+            unique_paths_by_base.setdefault(base, set()).add(_norm_log_path(raw) or base)
     out: list[str] = []
     for raw, base in zip(paths, basenames):
-        if counts.get(base, 0) > 1:
-            parts = [seg for seg in str(raw or "").replace("\\", "/").strip("/").split("/") if seg]
+        if len(unique_paths_by_base.get(base, ())) > 1:
+            parts = [seg for seg in _norm_log_path(raw).split("/") if seg]
             out.append(f"{parts[-2]}/{parts[-1]}" if len(parts) >= 2 else base)
         else:
             out.append(base)
+    return out
+
+
+def _annotate_read_labels(raw_paths: list[str], start_lines: list) -> list[str]:
+    short_names = _distinct_short_names(raw_paths)
+    norm_counts: dict[str, int] = {}
+    for raw in raw_paths:
+        norm = _norm_log_path(raw)
+        if norm:
+            norm_counts[norm] = norm_counts.get(norm, 0) + 1
+    out: list[str] = []
+    for raw, name, start in zip(raw_paths, short_names, start_lines):
+        if not name:
+            continue
+        repeated = norm_counts.get(_norm_log_path(raw), 0) > 1
+        line_num = start if isinstance(start, int) and not isinstance(start, bool) else None
+        if line_num is not None and (repeated or line_num > 1):
+            out.append(f"{name}:L{line_num}")
+        else:
+            out.append(name)
     return out
 
 
@@ -287,7 +311,7 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
     if name == "read_lines":
         path = _display_path(args.get("path", ""), short_path=short_path)
         start = args.get("start_line", 1)
-        count = args.get("max_lines", 100)
+        count = args.get("max_lines", 200)
         return f"{path} (L{start}, {count}行)"
 
     if name == "read_file":
@@ -295,7 +319,16 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
         offset = args.get("offset", 0)
         return f"{path} (offset={offset})" if offset else path
 
-    if name in ("read_project_files", "patch_project_files", "write_project_files"):
+    if name == "read_project_files":
+        items = args.get("files") if isinstance(args.get("files"), list) else []
+        valid_items = [item for item in items if isinstance(item, dict) and item.get("path")]
+        raw_paths = [str(item.get("path", "")) for item in valid_items]
+        start_lines = [item.get("start_line", 1) for item in valid_items]
+        names = _annotate_read_labels(raw_paths, start_lines)
+        preview = ", ".join(names[:3]) + ("..." if len(names) > 3 else "")
+        return f"{len(items)} 个文件 ({preview})" if preview else f"{len(items)} 个文件"
+
+    if name in ("patch_project_files", "write_project_files"):
         items = args.get("files") if isinstance(args.get("files"), list) else []
         raw_paths = [str(item.get("path", "")) for item in items if isinstance(item, dict) and item.get("path")]
         names = [n for n in _distinct_short_names(raw_paths) if n]
@@ -385,13 +418,26 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
 def _format_batch_error_suffix(err_items: list[dict]) -> str:
     if not err_items:
         return ""
-    first_err = next(
-        (str(r.get("error") or "").strip() for r in err_items if str(r.get("error") or "").strip()),
-        "",
+    first_pair = next(
+        (
+            (r, str(r.get("error") or "").strip())
+            for r in err_items
+            if str(r.get("error") or "").strip()
+        ),
+        None,
     )
-    if not first_err:
+    if first_pair is None:
         return ""
-    return f" (失败 {len(err_items)}: {_truncate_str(_compact_text(first_err), 80)})"
+    first_item, first_err = first_pair
+    raw_path = str(first_item.get("requested_path") or first_item.get("path") or "").strip()
+    label = _path_basename(raw_path) if raw_path else ""
+    if not label and first_item.get("query") is not None:
+        q_text = _compact_text(str(first_item.get("query") or ""))
+        if q_text:
+            label = f'"{_truncate_str(q_text, 24)}"'
+    err_text = _truncate_str(_compact_text(first_err), 80)
+    detail = f"{label}: {err_text}" if label else err_text
+    return f" (失败 {len(err_items)}: {detail})"
 
 
 def _extract_content_summary(content, *, max_str: int) -> tuple[str, dict | None]:
@@ -468,7 +514,9 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
         err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
-        all_names = _distinct_short_names([str(r.get("requested_path") or r.get("path") or "") for r in ok_items])
+        raw_paths = [str(r.get("requested_path") or r.get("path") or "") for r in ok_items]
+        start_lines = [r.get("start_line", 1) for r in ok_items]
+        all_names = _annotate_read_labels(raw_paths, start_lines)
         names = [n for n in all_names[:2] if n]
         preview = f" ({', '.join(names)}{'...' if len(ok_items) > 2 else ''})" if names else ""
         return f"成功 {len(ok_items)}/{len(results)} 个文件{preview}{_format_batch_error_suffix(err_items)}"

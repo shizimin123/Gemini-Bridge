@@ -770,6 +770,50 @@ class MediumProjectUXTests(unittest.TestCase):
         with self.assertRaises((PermissionError, NotADirectoryError, OSError)):
             fn("plain.txt/sub", parents=True)
 
+    def test_read_lines_and_read_project_files_default_to_200_lines(self):
+        proj = self.ws_root / "default-lines-proj"
+        proj.mkdir()
+        (proj / "long_doc.txt").write_text(
+            "".join(f"line {i}\n" for i in range(1, 251)),
+            encoding="utf-8",
+        )
+        tok, app = self._init_project_env(
+            {"dlp": {"root": str(proj), "tasks": {}, "instructions": []}},
+            "dlp",
+            origin="https://ux-lines200.example",
+            port=48800,
+        )
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://ux-lines200.example",
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                r1 = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "read_lines", "arguments": {"path": "long_doc.txt"}},
+                })
+                self.assertEqual(r1.status_code, 200)
+                d1 = r1.json()["result"].get("structuredContent") or json.loads(r1.json()["result"]["content"][0]["text"])
+                self.assertEqual(d1["next_line"], 201)
+                self.assertEqual(d1["total_lines"], 250)
+
+                r2 = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "read_project_files", "arguments": {"files": [{"path": "long_doc.txt"}]}},
+                })
+                self.assertEqual(r2.status_code, 200)
+                d2 = r2.json()["result"].get("structuredContent") or json.loads(r2.json()["result"]["content"][0]["text"])
+                self.assertEqual(d2["results"][0]["next_line"], 201)
+                self.assertEqual(d2["results"][0]["total_lines"], 250)
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

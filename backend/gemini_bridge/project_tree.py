@@ -167,9 +167,25 @@ def files_under(projects, checkout, folder, ignored=False, check_deadline=None):
 REGEX_SEARCH_TIMEOUT = 5.0
 TEXT_RG_TIMEOUT = 15.0
 BATCH_QUERY_TIMEOUT = 20.0
+BATCH_TOTAL_TIMEOUT = 28.0
 BATCH_CONCURRENCY = 2
 BATCH_RG_THREADS = 4
 MAX_REGEX_LINE_CHARS = 32_768
+_DEFAULT_SKIP_DIRS = (
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".idea",
+    ".gradle",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "unpackage",
+    ".nuxt",
+    ".next",
+    ".cache",
+)
 
 
 class _RgFallback(Exception):
@@ -265,6 +281,18 @@ def _rg_glob_args(checkout: Path, folder: Path, filt: str, case_sensitive: bool)
     return []
 
 
+def _rg_default_exclude_globs(checkout: Path, folder: Path, include_ignored: bool) -> list[str]:
+    args = ["--glob", "!.git", "--glob", "!.git/**"]
+    if include_ignored:
+        return args
+    rel_parts = {p.casefold() for p in folder.relative_to(checkout).parts}
+    for dirname in _DEFAULT_SKIP_DIRS:
+        if dirname.casefold() in rel_parts:
+            continue
+        args.extend(["--glob", f"!{dirname}/**", "--glob", f"!**/{dirname}/**"])
+    return args
+
+
 def _search_name_with_rg(
     rg_bin: str,
     projects,
@@ -290,10 +318,7 @@ def _search_name_with_rg(
         "--hidden",
         "--no-messages",
         "--no-require-git",
-        "--glob",
-        "!.git",
-        "--glob",
-        "!.git/**",
+        *_rg_default_exclude_globs(checkout, folder, include_ignored),
     ]
     if rg_threads is not None and rg_threads > 0:
         cmd.extend(["--threads", str(rg_threads)])
@@ -421,10 +446,7 @@ def _search_text_with_rg(
         "--max-columns",
         str(MAX_REGEX_LINE_CHARS),
         "--max-columns-preview",
-        "--glob",
-        "!.git",
-        "--glob",
-        "!.git/**",
+        *_rg_default_exclude_globs(checkout, folder, include_ignored),
     ]
     if rg_threads is not None and rg_threads > 0:
         cmd.extend(["--threads", str(rg_threads)])
@@ -575,6 +597,205 @@ def _search_text_with_rg(
         "includes_untracked": True,
         "includes_ignored": include_ignored,
     }
+
+
+def _batch_search_text_with_rg(
+    rg_bin: str,
+    projects,
+    checkout: Path,
+    folder: Path,
+    items: list[tuple[int, "SearchQuery"]],
+    glob_str: str,
+    case_sensitive: bool,
+    include_ignored: bool,
+    *,
+    timeout_seconds: float,
+    rg_threads: int | None = None,
+) -> dict[int, dict]:
+    """Run multiple literal text queries sharing one scope via a single ripgrep scan."""
+    if not folder.is_dir():
+        raise ValueError("Search scope must be a directory.")
+    filt = glob_str if case_sensitive else glob_str.casefold()
+    unique_queries = list(dict.fromkeys(item.query for _, item in items))
+    cmd = [
+        rg_bin,
+        "--json",
+        "--no-messages",
+        "--hidden",
+        "--no-require-git",
+        "--max-filesize",
+        "4M",
+        "--max-columns",
+        str(MAX_REGEX_LINE_CHARS),
+        "--max-columns-preview",
+        *_rg_default_exclude_globs(checkout, folder, include_ignored),
+    ]
+    if rg_threads is not None and rg_threads > 0:
+        cmd.extend(["--threads", str(rg_threads)])
+    cmd.extend(_rg_glob_args(checkout, folder, filt, case_sensitive))
+    if include_ignored:
+        cmd.append("--no-ignore")
+    cmd.append("--case-sensitive" if case_sensitive else "-i")
+    cmd.append("-F")
+    for q in unique_queries:
+        cmd.append(f"--regexp={q}")
+    cmd.extend(["--", "."])
+
+    states = [
+        {
+            "idx": idx,
+            "item": item,
+            "needle": item.query if case_sensitive else item.query.casefold(),
+            "wanted": item.offset + item.limit + 1,
+            "grouped": {},
+            "matches": [],
+            "done": False,
+        }
+        for idx, item in items
+    ]
+    checked_cache: dict[str, bool] = {}
+    timed_out = threading.Event()
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(folder),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_rg_creationflags(),
+        )
+    except OSError as exc:
+        raise _RgFallback(str(exc)) from exc
+
+    stderr_thread, stderr_buf = _start_stderr_drain(proc.stderr)
+    timer = threading.Timer(timeout_seconds, lambda: (timed_out.set(), _terminate_proc(proc)))
+    timer.daemon = True
+    timer.start()
+    early_stop = False
+
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if timed_out.is_set():
+                break
+            try:
+                event = json.loads(raw_line)
+            except ValueError:
+                continue
+            if event.get("type") != "match":
+                continue
+            data = event.get("data") or {}
+            rel = _normalize_rg_rel(checkout, folder, _decode_rg_value(data.get("path")))
+            if not rel or not _glob_matches(rel, filt, case_sensitive=case_sensitive):
+                continue
+
+            allowed = checked_cache.get(rel)
+            if allowed is None:
+                try:
+                    path = checked_path(projects, checkout, checkout / rel)
+                    allowed = path.is_file()
+                except (OSError, PermissionError):
+                    allowed = False
+                checked_cache[rel] = allowed
+            if not allowed:
+                continue
+
+            submatches = data.get("submatches") or []
+            if not submatches:
+                continue
+            line_text = _decode_rg_value(data.get("lines")).rstrip("\r\n")
+            line_no = int(data.get("line_number") or 1)
+            haystack = line_text if case_sensitive else line_text.casefold()
+
+            for st in states:
+                if st["done"]:
+                    continue
+                pos = haystack.find(st["needle"])
+                if pos < 0:
+                    continue
+                col = pos + 1
+                left = max(0, pos - 70)
+                excerpt = line_text[left:left + 220]
+                if st["item"].group_by_file:
+                    grouped = st["grouped"]
+                    existing = grouped.get(rel)
+                    if existing is None:
+                        if len(grouped) >= st["wanted"]:
+                            st["done"] = True
+                            continue
+                        grouped[rel] = {
+                            "path": rel,
+                            "match_count": 1,
+                            "first_line": line_no,
+                            "first_column": col,
+                            "excerpt": excerpt,
+                        }
+                    else:
+                        existing["match_count"] += 1
+                        if (line_no, col) < (existing["first_line"], existing["first_column"]):
+                            existing["first_line"] = line_no
+                            existing["first_column"] = col
+                            existing["excerpt"] = excerpt
+                else:
+                    st["matches"].append({"path": rel, "line": line_no, "column": col, "excerpt": excerpt})
+                    if len(st["matches"]) >= st["wanted"]:
+                        st["done"] = True
+
+            if all(st["done"] for st in states):
+                early_stop = True
+                _terminate_proc(proc)
+                break
+
+        rc = proc.wait()
+        stderr_thread.join(timeout=1.0)
+        if not timed_out.is_set() and not early_stop and rc not in (0, 1):
+            raise _RgFallback(bytes(stderr_buf).decode("utf-8", errors="replace"))
+    finally:
+        timer.cancel()
+        _terminate_proc(proc)
+        stderr_thread.join(timeout=0.5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    out: dict[int, dict] = {}
+    for st in states:
+        item = st["item"]
+        if timed_out.is_set() and not st["done"]:
+            out[st["idx"]] = {
+                "ok": False,
+                "query": item.query,
+                "mode": item.mode,
+                "under": item.under,
+                "error": "Search timed out; narrow the under path, glob, or query.",
+            }
+            continue
+        if item.group_by_file:
+            all_matches = sorted(
+                st["grouped"].values(),
+                key=lambda m: (m["path"], m["first_line"], m["first_column"]),
+            )
+        else:
+            all_matches = sorted(
+                st["matches"],
+                key=lambda m: (m["path"], m["line"], m["column"]),
+            )
+        page = all_matches[item.offset : item.offset + item.limit]
+        if not item.group_by_file and item.context_lines > 0 and page:
+            _attach_context_lines(checkout, page, item.context_lines)
+        out[st["idx"]] = {
+            "ok": True,
+            "query": item.query,
+            "mode": item.mode,
+            "under": item.under,
+            "matches": page,
+            "next_offset": item.offset + item.limit if len(all_matches) > item.offset + item.limit else None,
+        }
+    return out
 
 
 def _read_quantifier(pattern: str, idx: int) -> tuple[bool, int]:
@@ -1004,6 +1225,9 @@ def search(projects, project, worktree, mode, query, under, glob, case_sensitive
             "includes_untracked": True, "includes_ignored": include_ignored}
 
 
+_ORIG_SEARCH = search
+
+
 class SearchQuery(BaseModel, extra="forbid"):
     query: Annotated[str, Field(min_length=1, max_length=512)]
     mode: Literal["name", "text"] = "text"
@@ -1041,10 +1265,22 @@ def add_search(mcp, projects):
     ) -> dict:
         """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–5), and limit. Returns per-query matches without failing the whole batch on one invalid pattern."""
         _, _, checkout = projects.select(project, worktree)
+        batch_deadline = time.monotonic() + BATCH_TOTAL_TIMEOUT
         sem = asyncio.Semaphore(BATCH_CONCURRENCY)
+        results: list[dict | None] = [None] * len(queries)
 
-        async def run_one(item: SearchQuery) -> dict:
+        async def run_one(idx: int, item: SearchQuery) -> None:
             async with sem:
+                remaining = batch_deadline - time.monotonic()
+                if remaining <= 0.5:
+                    results[idx] = {
+                        "ok": False,
+                        "query": item.query,
+                        "mode": item.mode,
+                        "under": item.under,
+                        "error": "Batch search timed out; narrow the under path, glob, or query.",
+                    }
+                    return
                 try:
                     res = await asyncio.to_thread(
                         search,
@@ -1062,10 +1298,10 @@ def add_search(mcp, projects):
                         item.regex,
                         item.group_by_file,
                         item.context_lines,
-                        timeout_seconds=BATCH_QUERY_TIMEOUT,
+                        timeout_seconds=min(BATCH_QUERY_TIMEOUT, remaining),
                         rg_threads=BATCH_RG_THREADS,
                     )
-                    return {
+                    results[idx] = {
                         "ok": True,
                         "query": item.query,
                         "mode": item.mode,
@@ -1074,7 +1310,7 @@ def add_search(mcp, projects):
                         "next_offset": res["next_offset"],
                     }
                 except Exception as exc:
-                    return {
+                    results[idx] = {
                         "ok": False,
                         "query": item.query,
                         "mode": item.mode,
@@ -1082,5 +1318,85 @@ def add_search(mcp, projects):
                         "error": str(exc),
                     }
 
-        results = list(await asyncio.gather(*(run_one(item) for item in queries)))
+        pending_singles: list[tuple[int, SearchQuery]] = []
+        grouped_batches: dict[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]] = {}
+        rg_bin = find_rg() if search is _ORIG_SEARCH else None
+
+        if rg_bin and len(queries) > 1:
+            for idx, item in enumerate(queries):
+                if (
+                    item.mode == "text"
+                    and not item.regex
+                    and "\n" not in item.query
+                    and "\r" not in item.query
+                ):
+                    try:
+                        folder = checked_path(projects, checkout, item.under)
+                    except Exception:
+                        pending_singles.append((idx, item))
+                        continue
+                    if folder.is_dir():
+                        key = (folder, item.glob, item.case_sensitive, item.include_ignored)
+                        grouped_batches.setdefault(key, []).append((idx, item))
+                        continue
+                pending_singles.append((idx, item))
+        else:
+            pending_singles = list(enumerate(queries))
+
+        merged_groups: list[tuple[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]]] = []
+        for key, group_items in grouped_batches.items():
+            if len(group_items) >= 2:
+                merged_groups.append((key, group_items))
+            else:
+                pending_singles.extend(group_items)
+
+        async def run_merged(key: tuple[Path, str, bool, bool], group_items: list[tuple[int, SearchQuery]]) -> None:
+            folder, glob_str, case_sensitive, include_ignored = key
+            async with sem:
+                remaining = batch_deadline - time.monotonic()
+                if remaining <= 0.5:
+                    for idx, item in group_items:
+                        results[idx] = {
+                            "ok": False,
+                            "query": item.query,
+                            "mode": item.mode,
+                            "under": item.under,
+                            "error": "Batch search timed out; narrow the under path, glob, or query.",
+                        }
+                    return
+                try:
+                    merged_out = await asyncio.to_thread(
+                        _batch_search_text_with_rg,
+                        rg_bin,
+                        projects,
+                        checkout,
+                        folder,
+                        group_items,
+                        glob_str,
+                        case_sensitive,
+                        include_ignored,
+                        timeout_seconds=min(BATCH_QUERY_TIMEOUT, remaining),
+                        rg_threads=BATCH_RG_THREADS,
+                    )
+                    for idx, res in merged_out.items():
+                        results[idx] = res
+                    return
+                except _RgFallback:
+                    pass
+                except Exception as exc:
+                    for idx, item in group_items:
+                        results[idx] = {
+                            "ok": False,
+                            "query": item.query,
+                            "mode": item.mode,
+                            "under": item.under,
+                            "error": str(exc),
+                        }
+                    return
+            await asyncio.gather(*(run_one(idx, item) for idx, item in group_items))
+
+        await asyncio.gather(
+            *(run_merged(key, group_items) for key, group_items in merged_groups),
+            *(run_one(idx, item) for idx, item in pending_singles),
+        )
         return {"checkout": str(checkout), "results": results}

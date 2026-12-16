@@ -46,7 +46,7 @@ class Edit(BaseModel, extra="forbid"):
 class FilePage(BaseModel, extra="forbid"):
     path: str
     start_line: Annotated[int, Field(ge=1)] = 1
-    max_lines: Annotated[int, Field(ge=1, le=400)] = 100
+    max_lines: Annotated[int, Field(ge=1, le=400)] = 200
 
 
 class PatchFile(BaseModel, extra="forbid"):
@@ -578,7 +578,7 @@ def _read_batch(projects, files, project, worktree):
 def add_edit_tools(mcp, projects):
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
-                   max_lines: Annotated[int, Field(ge=1, le=400)] = 100,
+                   max_lines: Annotated[int, Field(ge=1, le=400)] = 200,
                    project: str | None = None, worktree: str | None = None) -> dict:
         """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch."""
         _, _, checkout = projects.select(project, worktree)

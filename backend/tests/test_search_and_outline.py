@@ -479,6 +479,191 @@ class SearchAndOutlineTests(unittest.TestCase):
 
             asyncio.run(exercise())
 
+    def test_rg_skips_default_heavy_dirs_unless_ignored_or_explicit(self):
+        if not find_rg():
+            self.skipTest("ripgrep binary not available")
+
+        for rel in (
+            "node_modules/pkg/index.js",
+            "target/classes/Gen.java",
+            ".idea/misc.xml",
+            "src/App.java",
+        ):
+            target = self.proj / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("const TargetMarkerToken = 1;\n", encoding="utf-8")
+
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+
+        default_res = search(projects, None, None, "text", "TargetMarkerToken", ".", "*", False, False, 0, 50)
+        self.assertEqual([m["path"] for m in default_res["matches"]], ["src/App.java"])
+
+        explicit_res = search(projects, None, None, "text", "TargetMarkerToken", "target", "*", False, False, 0, 50)
+        self.assertEqual([m["path"] for m in explicit_res["matches"]], ["target/classes/Gen.java"])
+
+        ignored_res = search(projects, None, None, "text", "TargetMarkerToken", ".", "*", False, True, 0, 50)
+        self.assertEqual(
+            {m["path"] for m in ignored_res["matches"]},
+            {"node_modules/pkg/index.js", "target/classes/Gen.java", ".idea/misc.xml", "src/App.java"},
+        )
+
+    def test_batch_search_merges_same_scope_text_queries_into_single_rg(self):
+        if not find_rg():
+            self.skipTest("ripgrep binary not available")
+
+        (self.proj / "AuthDemo.java").write_text(
+            "before line\npublic class SecurityAuthControl {\n  void check() { AlphaToken(); BetaToken(); }\n}\nafter line\n",
+            encoding="utf-8",
+        )
+        origin = "https://batch-merge.example"
+        owner = OwnerAuth(self.state / "owner.sqlite3", origin, "fixture")
+        with owner.tx() as db:
+            tok = owner.issue(db, "test-client")
+        cid = owner.connection_id(digest(tok.refresh_token))
+        app = build_app(self.state, 48794, origin, nonce="nonce-bm", plugins=[])
+
+        with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+            reply = dispatch({
+                "v": 1,
+                "op": "policy.save",
+                "projectId": "demo",
+                "revision": 0,
+                "policy": {
+                    "connectionId": cid,
+                    "read": "allow",
+                    "write": "deny",
+                    "delete": "deny",
+                    "command": "deny",
+                    "push": "deny",
+                    "power": "deny",
+                    "tasks": {},
+                    "plugins": {},
+                },
+            }, self.state)
+        self.assertTrue(reply["ok"], reply)
+
+        orig_popen = subprocess.Popen
+        spawn_cmds: list[list[str]] = []
+
+        def _counting_popen(cmd, *args, **kwargs):
+            if cmd and os.path.basename(str(cmd[0])).casefold().startswith("rg"):
+                spawn_cmds.append(list(cmd))
+            return orig_popen(cmd, *args, **kwargs)
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=origin,
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                with patch("gemini_bridge.project_tree.subprocess.Popen", side_effect=_counting_popen):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "batch_search",
+                            "arguments": {
+                                "queries": [
+                                    {"query": "SecurityAuth", "mode": "text"},
+                                    {"query": "SecurityAuthControl", "mode": "text"},
+                                    {"query": "AlphaToken", "mode": "text", "group_by_file": False, "context_lines": 1},
+                                    {"query": "BetaToken", "mode": "text", "group_by_file": False},
+                                ],
+                            },
+                        },
+                    })
+                self.assertEqual(resp.status_code, 200)
+                res = resp.json()["result"]
+                self.assertFalse(res["isError"], res)
+                data = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+                self.assertEqual(len(spawn_cmds), 1)
+                self.assertTrue(all(r["ok"] for r in data["results"]), data)
+                self.assertEqual(data["results"][0]["matches"][0]["path"], "AuthDemo.java")
+                self.assertEqual(data["results"][1]["matches"][0]["path"], "AuthDemo.java")
+                alpha_hit = data["results"][2]["matches"][0]
+                self.assertEqual(alpha_hit["path"], "AuthDemo.java")
+                self.assertEqual(alpha_hit["before"], ["public class SecurityAuthControl {"])
+                self.assertEqual(alpha_hit["after"], ["}"])
+                self.assertEqual(data["results"][3]["matches"][0]["path"], "AuthDemo.java")
+
+        asyncio.run(exercise())
+
+    def test_batch_search_respects_total_timeout_budget(self):
+        origin = "https://batch-budget.example"
+        owner = OwnerAuth(self.state / "owner.sqlite3", origin, "fixture")
+        with owner.tx() as db:
+            tok = owner.issue(db, "test-client")
+        cid = owner.connection_id(digest(tok.refresh_token))
+        app = build_app(self.state, 48795, origin, nonce="nonce-bb", plugins=[])
+
+        with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+            reply = dispatch({
+                "v": 1,
+                "op": "policy.save",
+                "projectId": "demo",
+                "revision": 0,
+                "policy": {
+                    "connectionId": cid,
+                    "read": "allow",
+                    "write": "deny",
+                    "delete": "deny",
+                    "command": "deny",
+                    "push": "deny",
+                    "power": "deny",
+                    "tasks": {},
+                    "plugins": {},
+                },
+            }, self.state)
+        self.assertTrue(reply["ok"], reply)
+
+        from gemini_bridge import project_tree
+
+        called: list[str] = []
+
+        def _slow_search(*args, **kwargs):
+            q = args[4] if len(args) > 4 else kwargs.get("query")
+            called.append(q)
+            time.sleep(0.35)
+            return {"matches": [], "next_offset": None}
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=origin,
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                with (
+                    patch.object(project_tree, "BATCH_TOTAL_TIMEOUT", 0.7),
+                    patch("gemini_bridge.project_tree.search", side_effect=_slow_search),
+                ):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "batch_search",
+                            "arguments": {
+                                "queries": [
+                                    {"query": "Q1", "mode": "text"},
+                                    {"query": "Q2", "mode": "text"},
+                                    {"query": "Q3", "mode": "text"},
+                                ],
+                            },
+                        },
+                    })
+                self.assertEqual(resp.status_code, 200)
+                res = resp.json()["result"]
+                self.assertFalse(res["isError"], res)
+                data = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+                self.assertEqual(len(called), 2)
+                self.assertTrue(data["results"][0]["ok"])
+                self.assertTrue(data["results"][1]["ok"])
+                self.assertFalse(data["results"][2]["ok"])
+                self.assertIn("Batch search timed out", data["results"][2]["error"])
+
+        asyncio.run(exercise())
+
 
 if __name__ == "__main__":
     unittest.main()

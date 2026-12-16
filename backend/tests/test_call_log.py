@@ -416,6 +416,54 @@ class CallLogTests(unittest.TestCase):
         self.assertIn("--log-max-mb", help_text)
         self.assertIn("--log-backups", help_text)
 
+    def test_segmented_read_project_files_shows_line_offsets(self):
+        arg_summary = summarize_args("read_project_files", {
+            "files": [
+                {"path": "scripts/sdd_check.py", "start_line": 1},
+                {"path": "scripts/sdd_check.py", "start_line": 201},
+                {"path": "prd.md"},
+            ]
+        })
+        self.assertEqual(arg_summary, "3 个文件 (sdd_check.py:L1, sdd_check.py:L201, prd.md)")
+
+        res_status, res_summary = summarize_result(
+            {
+                "results": [
+                    {"ok": True, "requested_path": "scripts/sdd_check.py", "start_line": 1},
+                    {"ok": True, "requested_path": "scripts/sdd_check.py", "start_line": 201},
+                    {"ok": True, "requested_path": "prd.md", "start_line": 1},
+                ]
+            },
+            tool_name="read_project_files",
+        )
+        self.assertEqual(res_status, "succeeded")
+        self.assertEqual(res_summary, "成功 3/3 个文件 (sdd_check.py:L1, sdd_check.py:L201...)")
+
+    def test_batch_error_suffix_includes_failed_target_label(self):
+        file_status, file_summary = summarize_result(
+            {
+                "results": [
+                    {"ok": True, "requested_path": "a/Ok.java", "start_line": 1},
+                    {"ok": False, "requested_path": "tests/FooTest.java", "error": "[WinError 2] 系统找不到指定的文件。"},
+                ]
+            },
+            tool_name="read_project_files",
+        )
+        self.assertEqual(file_status, "succeeded")
+        self.assertEqual(file_summary, "成功 1/2 个文件 (Ok.java) (失败 1: FooTest.java: [WinError 2] 系统找不到指定的文件。)")
+
+        search_status, search_summary = summarize_result(
+            {
+                "results": [
+                    {"ok": True, "query": "OK", "matches": [{"path": "x.java"}]},
+                    {"ok": False, "query": "FEAT-005", "error": "Search timed out; narrow the under path"},
+                ]
+            },
+            tool_name="batch_search",
+        )
+        self.assertEqual(search_status, "succeeded")
+        self.assertEqual(search_summary, '成功 1/2 个查询，共命中 1 处 (失败 1: "FEAT-005": Search timed out; narrow the under path)')
+
 
 if __name__ == "__main__":
     unittest.main()
