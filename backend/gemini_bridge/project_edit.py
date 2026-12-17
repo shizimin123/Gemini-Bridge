@@ -47,6 +47,15 @@ class FilePage(BaseModel, extra="forbid"):
     path: str
     start_line: Annotated[int, Field(ge=1)] = 1
     max_lines: Annotated[int, Field(ge=1, le=400)] = 200
+    end_line: Annotated[int | None, Field(ge=1)] = None
+
+
+def _effective_max_lines(start_line: int, max_lines: int, end_line: int | None) -> int:
+    if end_line is None:
+        return max_lines
+    if end_line < start_line:
+        raise ValueError(f"end_line ({end_line}) must be >= start_line ({start_line}).")
+    return min(400, end_line - start_line + 1)
 
 
 class PatchFile(BaseModel, extra="forbid"):
@@ -568,7 +577,8 @@ def _read_batch(projects, files, project, worktree):
     results = []
     for item in files:
         try:
-            page = lines_at(projects.path(checkout, item.path), item.start_line, item.max_lines)
+            count = _effective_max_lines(item.start_line, item.max_lines, item.end_line)
+            page = lines_at(projects.path(checkout, item.path), item.start_line, count)
             results.append({"requested_path": item.path, "ok": True, **page})
         except (OSError, ValueError, UnicodeError) as exc:
             results.append({"requested_path": item.path, "ok": False, "error": str(exc)})
@@ -579,17 +589,19 @@ def add_edit_tools(mcp, projects):
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
                    max_lines: Annotated[int, Field(ge=1, le=400)] = 200,
+                   end_line: Annotated[int | None, Field(ge=1)] = None,
                    project: str | None = None, worktree: str | None = None) -> dict:
-        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Returns exact text, next_line and whole-file sha256 for apply_patch."""
+        """Read numbered lines (1-based) of a local UTF-8 source/project file (按行号读取本机项目代码/文本文件). Optional inclusive end_line overrides max_lines (capped at 400). Returns exact text, next_line and whole-file sha256 for apply_patch."""
         _, _, checkout = projects.select(project, worktree)
-        return lines_at(projects.path(checkout, path), start_line, max_lines)
+        count = _effective_max_lines(start_line, max_lines, end_line)
+        return lines_at(projects.path(checkout, path), start_line, count)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def read_project_files(
         files: Annotated[list[FilePage], Field(min_length=1, max_length=12)],
         project: str | None = None, worktree: str | None = None,
     ) -> dict:
-        """Batch-read up to 12 local project UTF-8 file ranges in one call (批量读取本机项目多个代码/文本文件). Each result includes its full-file sha256 for apply_patch, numbered range and next_line. Paths stay in the selected checkout; a failed file is reported separately without losing other results."""
+        """Batch-read up to 12 local project UTF-8 file ranges in one call (批量读取本机项目多个代码/文本文件). Each item accepts start_line and max_lines or inclusive end_line (capped at 400), and returns full-file sha256 for apply_patch, numbered range and next_line. Paths stay in the selected checkout; a failed file is reported separately without losing other results."""
         return await asyncio.to_thread(_read_batch, projects, files, project, worktree)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))

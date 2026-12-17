@@ -812,6 +812,41 @@ class MediumProjectUXTests(unittest.TestCase):
                 self.assertEqual(d2["results"][0]["next_line"], 201)
                 self.assertEqual(d2["results"][0]["total_lines"], 250)
 
+                # end_line support on read_lines and read_project_files
+                r3 = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "read_lines", "arguments": {"path": "long_doc.txt", "start_line": 10, "end_line": 25}},
+                })
+                self.assertEqual(r3.status_code, 200)
+                self.assertFalse(r3.json()["result"]["isError"])
+                d3 = r3.json()["result"].get("structuredContent") or json.loads(r3.json()["result"]["content"][0]["text"])
+                self.assertEqual(d3["start_line"], 10)
+                self.assertEqual(d3["next_line"], 26)
+
+                r4 = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "read_project_files",
+                        "arguments": {
+                            "files": [
+                                {"path": "long_doc.txt", "start_line": 10, "end_line": 25},
+                                {"path": "long_doc.txt", "start_line": 30, "end_line": 20},
+                            ],
+                        },
+                    },
+                })
+                self.assertEqual(r4.status_code, 200)
+                self.assertFalse(r4.json()["result"]["isError"])
+                d4 = r4.json()["result"].get("structuredContent") or json.loads(r4.json()["result"]["content"][0]["text"])
+                self.assertTrue(d4["results"][0]["ok"])
+                self.assertEqual(d4["results"][0]["next_line"], 26)
+                self.assertFalse(d4["results"][1]["ok"])
+                self.assertIn("end_line", d4["results"][1]["error"])
+
         asyncio.run(exercise())
 
 

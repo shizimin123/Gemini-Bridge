@@ -664,6 +664,184 @@ class SearchAndOutlineTests(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_rg_text_mode_skips_binary_and_minified_exts_unless_explicit(self):
+        if not find_rg():
+            self.skipTest("ripgrep binary not available")
+
+        (self.proj / "photo.png").write_text("MarkerExtToken\n", encoding="utf-8")
+        (self.proj / "bundle.min.js").write_text("MarkerExtToken\n", encoding="utf-8")
+        (self.proj / "App.java").write_text("MarkerExtToken\n", encoding="utf-8")
+
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+
+        text_default = search(projects, None, None, "text", "MarkerExtToken", ".", "*", False, False, 0, 20)
+        self.assertEqual([m["path"] for m in text_default["matches"]], ["App.java"])
+
+        text_min_glob = search(projects, None, None, "text", "MarkerExtToken", ".", "*.min.js", False, False, 0, 20)
+        self.assertEqual([m["path"] for m in text_min_glob["matches"]], ["bundle.min.js"])
+
+        text_ignored = search(projects, None, None, "text", "MarkerExtToken", ".", "*", False, True, 0, 20)
+        self.assertEqual({m["path"] for m in text_ignored["matches"]}, {"App.java", "bundle.min.js", "photo.png"})
+
+        name_default = search(projects, None, None, "name", "photo", ".", "*", False, False, 0, 20)
+        self.assertEqual([m["path"] for m in name_default["matches"]], ["photo.png"])
+
+    def test_batch_search_merges_name_queries_and_uses_single_rg_threads(self):
+        if not find_rg():
+            self.skipTest("ripgrep binary not available")
+
+        from gemini_bridge import project_tree
+
+        (self.proj / "StudentServiceImpl.java").write_text("class S {}\n", encoding="utf-8")
+        (self.proj / "SysBaseApiImpl.java").write_text("class B {}\n", encoding="utf-8")
+        (self.proj / "FileController.java").write_text("class F {}\n", encoding="utf-8")
+
+        origin = "https://batch-name-merge.example"
+        owner = OwnerAuth(self.state / "owner.sqlite3", origin, "fixture")
+        with owner.tx() as db:
+            tok = owner.issue(db, "test-client")
+        cid = owner.connection_id(digest(tok.refresh_token))
+        app = build_app(self.state, 48796, origin, nonce="nonce-bnm", plugins=[])
+
+        with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+            reply = dispatch({
+                "v": 1,
+                "op": "policy.save",
+                "projectId": "demo",
+                "revision": 0,
+                "policy": {
+                    "connectionId": cid,
+                    "read": "allow",
+                    "write": "deny",
+                    "delete": "deny",
+                    "command": "deny",
+                    "push": "deny",
+                    "power": "deny",
+                    "tasks": {},
+                    "plugins": {},
+                },
+            }, self.state)
+        self.assertTrue(reply["ok"], reply)
+
+        orig_popen = subprocess.Popen
+        rg_cmds: list[list[str]] = []
+
+        def _counting_popen(cmd, *args, **kwargs):
+            if cmd and os.path.basename(str(cmd[0])).casefold().startswith("rg"):
+                rg_cmds.append(list(cmd))
+            return orig_popen(cmd, *args, **kwargs)
+
+        async def exercise():
+            async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url=origin,
+                headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+            ) as client:
+                with patch("gemini_bridge.project_tree.subprocess.Popen", side_effect=_counting_popen):
+                    resp = await client.post("/mcp", json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "batch_search",
+                            "arguments": {
+                                "queries": [
+                                    {"query": "StudentServiceImpl", "mode": "name"},
+                                    {"query": "SysBaseApiImpl", "mode": "name"},
+                                    {"query": "FileController", "mode": "name"},
+                                ],
+                            },
+                        },
+                    })
+                self.assertEqual(resp.status_code, 200)
+                res = resp.json()["result"]
+                self.assertFalse(res["isError"], res)
+                data = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+                self.assertEqual(len(rg_cmds), 1)
+                idx = rg_cmds[0].index("--threads")
+                self.assertEqual(rg_cmds[0][idx + 1], str(project_tree.BATCH_SINGLE_RG_THREADS))
+                self.assertEqual([r["matches"][0]["path"] for r in data["results"]], [
+                    "StudentServiceImpl.java",
+                    "SysBaseApiImpl.java",
+                    "FileController.java",
+                ])
+
+        asyncio.run(exercise())
+
+    def test_batch_search_preserves_partial_matches_on_timeout(self):
+        from gemini_bridge import project_tree
+
+        (self.proj / "PartialHit.java").write_text("FOUND_PARTIAL\n", encoding="utf-8")
+        projects = Projects(self.state / "projects.json", None if os.name == "nt" else Path("/"), self.state)
+
+        match_line = (json.dumps({
+            "type": "match",
+            "data": {
+                "path": {"text": "PartialHit.java"},
+                "lines": {"text": "FOUND_PARTIAL\n"},
+                "line_number": 1,
+                "submatches": [{"match": {"text": "FOUND_PARTIAL"}, "start": 0, "end": 13}],
+            },
+        }) + "\n").encode("utf-8")
+
+        class _SlowPipe:
+            def __init__(self):
+                self._read = False
+                self.closed = False
+
+            def __iter__(self):
+                yield match_line
+                deadline = time.monotonic() + 0.6
+                while not self.closed and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+            def close(self):
+                self.closed = True
+
+        class _SlowRgProc:
+            def __init__(self, *args, **kwargs):
+                self.stdout = _SlowPipe()
+                self.stderr = io.BytesIO(b"")
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                self._rc = 1
+                return 1
+
+            def terminate(self):
+                self._rc = 1
+                self.stdout.close()
+
+            def kill(self):
+                self.terminate()
+
+        items = [
+            (0, project_tree.SearchQuery(query="FOUND_PARTIAL", mode="text")),
+            (1, project_tree.SearchQuery(query="NEVER_FOUND", mode="text")),
+        ]
+        with patch("gemini_bridge.project_tree.subprocess.Popen", side_effect=_SlowRgProc):
+            res = project_tree._batch_search_text_with_rg(
+                "rg",
+                projects,
+                self.proj,
+                self.proj,
+                items,
+                "*",
+                False,
+                False,
+                timeout_seconds=0.12,
+                rg_threads=4,
+            )
+
+        self.assertTrue(res[0]["ok"])
+        self.assertTrue(res[0].get("partial"))
+        self.assertEqual([m["path"] for m in res[0]["matches"]], ["PartialHit.java"])
+        self.assertFalse(res[1]["ok"])
+        self.assertIn("timed out", res[1]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

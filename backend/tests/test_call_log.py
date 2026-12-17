@@ -464,6 +464,53 @@ class CallLogTests(unittest.TestCase):
         self.assertEqual(search_status, "succeeded")
         self.assertEqual(search_summary, '成功 1/2 个查询，共命中 1 处 (失败 1: "FEAT-005": Search timed out; narrow the under path)')
 
+    def test_write_errors_partial_search_traceback_and_end_line_logs(self):
+        self.assertEqual(
+            summarize_args("read_lines", {"path": "Foo.java", "start_line": 10, "end_line": 25}),
+            "Foo.java (L10-L25)",
+        )
+
+        w_status, w_summary = summarize_result(
+            {
+                "results": [
+                    {"ok": False, "requested_path": "a/Spec.md", "error": "File exists"},
+                    {"ok": False, "requested_path": "b/Plan.md", "error": "File exists"},
+                ]
+            },
+            tool_name="write_project_files",
+        )
+        self.assertEqual(w_status, "succeeded")
+        self.assertEqual(w_summary, "写入 0/2 个文件 (失败 2: Spec.md: File exists)")
+
+        p_status, p_summary = summarize_result(
+            {
+                "results": [
+                    {"ok": True, "query": "file.storage.type", "partial": True, "matches": [{"path": "application.yml"}]},
+                    {"ok": False, "query": "001", "error": "Search timed out; narrow the under path"},
+                ]
+            },
+            tool_name="batch_search",
+        )
+        self.assertEqual(p_status, "succeeded")
+        self.assertEqual(p_summary, '成功 1/2 个查询，共命中 1 处 (部分超时 1) (失败 1: "001": Search timed out; narrow the under path)')
+
+        tb_status, tb_summary = summarize_result(
+            {
+                "job_id": "job-tb",
+                "exit_code": 1,
+                "stderr_tail": (
+                    "Traceback (most recent call last):\n"
+                    "  File \"<frozen runpy>\", line 198, in _run_module_as_main\n"
+                    "  File \"D:\\app\\check.py\", line 12, in <module>\n"
+                    "PermissionError: [WinError 786] Blocked by policy\n"
+                ),
+            },
+            tool_name="run_command",
+        )
+        self.assertEqual(tb_status, "failed")
+        self.assertIn("PermissionError: [WinError 786] Blocked by policy", tb_summary)
+        self.assertNotIn("<frozen runpy>", tb_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

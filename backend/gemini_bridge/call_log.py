@@ -311,6 +311,9 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
     if name == "read_lines":
         path = _display_path(args.get("path", ""), short_path=short_path)
         start = args.get("start_line", 1)
+        end = args.get("end_line")
+        if isinstance(end, int) and not isinstance(end, bool):
+            return f"{path} (L{start}-L{end})"
         count = args.get("max_lines", 200)
         return f"{path} (L{start}, {count}行)"
 
@@ -415,6 +418,15 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
     return _format_kv_args(args, short_path=short_path)
 
 
+def _extract_error_summary(raw: str) -> str:
+    text = str(raw or "").strip()
+    if "Traceback (most recent call last):" in text:
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if len(lines) >= 2:
+            return _compact_text(lines[-1])
+    return _compact_text(text)
+
+
 def _format_batch_error_suffix(err_items: list[dict]) -> str:
     if not err_items:
         return ""
@@ -493,7 +505,9 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
         ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
         err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
         hit_total = sum(len(r.get("matches") or []) for r in ok_items)
-        return f"成功 {len(ok_items)}/{len(results)} 个查询，共命中 {hit_total} 处{_format_batch_error_suffix(err_items)}"
+        partial_count = sum(1 for r in ok_items if r.get("partial"))
+        partial_suffix = f" (部分超时 {partial_count})" if partial_count else ""
+        return f"成功 {len(ok_items)}/{len(results)} 个查询，共命中 {hit_total} 处{partial_suffix}{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "search_files" and "matches" in data:
         matches = data.get("matches") if isinstance(data.get("matches"), list) else []
@@ -524,7 +538,8 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
     if tool_name == "write_project_files" and "results" in data:
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_count = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
-        return f"写入 {ok_count}/{len(results)} 个文件"
+        err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
+        return f"写入 {ok_count}/{len(results)} 个文件{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "patch_project_files" and "files" in data:
         files = data.get("files") if isinstance(data.get("files"), list) else []
@@ -554,7 +569,7 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
                 or data.get("stdout_tail")
             )
             if isinstance(err_src, str) and err_src.strip():
-                parts.append(_truncate_str(_compact_text(err_src), 120))
+                parts.append(_truncate_str(_extract_error_summary(err_src), 120))
         return " ".join(parts)
 
     filtered = {k: v for k, v in data.items() if k not in _NOISE_RESULT_KEYS}

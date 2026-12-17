@@ -170,6 +170,7 @@ BATCH_QUERY_TIMEOUT = 20.0
 BATCH_TOTAL_TIMEOUT = 28.0
 BATCH_CONCURRENCY = 2
 BATCH_RG_THREADS = 4
+BATCH_SINGLE_RG_THREADS = min(8, os.cpu_count() or 8)
 MAX_REGEX_LINE_CHARS = 32_768
 _DEFAULT_SKIP_DIRS = (
     "node_modules",
@@ -185,6 +186,14 @@ _DEFAULT_SKIP_DIRS = (
     ".nuxt",
     ".next",
     ".cache",
+)
+_DEFAULT_TEXT_SKIP_EXTS = (
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tif", "tiff",
+    "woff", "woff2", "ttf", "eot", "otf",
+    "mp3", "mp4", "wav", "avi", "mov", "mkv", "flv", "webm",
+    "pdf", "zip", "tar", "gz", "tgz", "7z", "rar",
+    "jar", "war", "ear", "class", "exe", "dll", "so", "dylib",
+    "pyc", "pyo", "bcmap", "min.js", "min.css", "map",
 )
 
 
@@ -281,7 +290,14 @@ def _rg_glob_args(checkout: Path, folder: Path, filt: str, case_sensitive: bool)
     return []
 
 
-def _rg_default_exclude_globs(checkout: Path, folder: Path, include_ignored: bool) -> list[str]:
+def _rg_default_exclude_globs(
+    checkout: Path,
+    folder: Path,
+    include_ignored: bool,
+    *,
+    text_mode: bool = False,
+    filt: str = "*",
+) -> list[str]:
     args = ["--glob", "!.git", "--glob", "!.git/**"]
     if include_ignored:
         return args
@@ -290,6 +306,12 @@ def _rg_default_exclude_globs(checkout: Path, folder: Path, include_ignored: boo
         if dirname.casefold() in rel_parts:
             continue
         args.extend(["--glob", f"!{dirname}/**", "--glob", f"!**/{dirname}/**"])
+    if text_mode:
+        filt_cf = filt.casefold()
+        for ext in _DEFAULT_TEXT_SKIP_EXTS:
+            if filt_cf.endswith("." + ext):
+                continue
+            args.extend(["--iglob", f"!*.{ext}"])
     return args
 
 
@@ -446,7 +468,7 @@ def _search_text_with_rg(
         "--max-columns",
         str(MAX_REGEX_LINE_CHARS),
         "--max-columns-preview",
-        *_rg_default_exclude_globs(checkout, folder, include_ignored),
+        *_rg_default_exclude_globs(checkout, folder, include_ignored, text_mode=True, filt=filt),
     ]
     if rg_threads is not None and rg_threads > 0:
         cmd.extend(["--threads", str(rg_threads)])
@@ -599,6 +621,186 @@ def _search_text_with_rg(
     }
 
 
+def _finalize_batch_rg_results(
+    states: list[dict],
+    checkout: Path,
+    timed_out: bool,
+    *,
+    is_text: bool,
+) -> dict[int, dict]:
+    out: dict[int, dict] = {}
+    for st in states:
+        item = st["item"]
+        incomplete_timeout = timed_out and not st["done"]
+        if is_text and item.group_by_file:
+            all_matches = sorted(
+                st["grouped"].values(),
+                key=lambda m: (m["path"], m["first_line"], m["first_column"]),
+            )
+        elif is_text:
+            all_matches = sorted(
+                st["matches"],
+                key=lambda m: (m["path"], m["line"], m["column"]),
+            )
+        else:
+            all_matches = sorted(st["matches"], key=lambda m: m["path"])
+
+        page = all_matches[item.offset : item.offset + item.limit]
+        if incomplete_timeout and not page:
+            out[st["idx"]] = {
+                "ok": False,
+                "query": item.query,
+                "mode": item.mode,
+                "under": item.under,
+                "error": "Search timed out; narrow the under path, glob, or query.",
+            }
+            continue
+        if is_text and not item.group_by_file and item.context_lines > 0 and page:
+            _attach_context_lines(checkout, page, item.context_lines)
+        entry = {
+            "ok": True,
+            "query": item.query,
+            "mode": item.mode,
+            "under": item.under,
+            "matches": page,
+            "next_offset": item.offset + item.limit if len(all_matches) > item.offset + item.limit else None,
+        }
+        if incomplete_timeout:
+            entry["partial"] = True
+            entry["warning"] = (
+                "Search timed out before scanning all files; narrow the under path or glob for exhaustive results."
+            )
+        out[st["idx"]] = entry
+    return out
+
+
+def _batch_search_name_with_rg(
+    rg_bin: str,
+    projects,
+    checkout: Path,
+    folder: Path,
+    items: list[tuple[int, "SearchQuery"]],
+    glob_str: str,
+    case_sensitive: bool,
+    include_ignored: bool,
+    *,
+    timeout_seconds: float,
+    rg_threads: int | None = None,
+) -> dict[int, dict]:
+    """Run multiple literal name queries sharing one scope via a single ripgrep --files scan."""
+    if not folder.is_dir():
+        raise ValueError("Search scope must be a directory.")
+    filt = glob_str if case_sensitive else glob_str.casefold()
+    cmd = [
+        rg_bin,
+        "--files",
+        "--hidden",
+        "--no-messages",
+        "--no-require-git",
+        *_rg_default_exclude_globs(checkout, folder, include_ignored, text_mode=False),
+    ]
+    if rg_threads is not None and rg_threads > 0:
+        cmd.extend(["--threads", str(rg_threads)])
+    cmd.extend(_rg_glob_args(checkout, folder, filt, case_sensitive))
+    if include_ignored:
+        cmd.append("--no-ignore")
+    cmd.append(".")
+
+    states = [
+        {
+            "idx": idx,
+            "item": item,
+            "needle": item.query if case_sensitive else item.query.casefold(),
+            "wanted": item.offset + item.limit + 1,
+            "matches": [],
+            "done": False,
+        }
+        for idx, item in items
+    ]
+    checked_cache: dict[str, bool] = {}
+    timed_out = threading.Event()
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(folder),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_rg_creationflags(),
+        )
+    except OSError as exc:
+        raise _RgFallback(str(exc)) from exc
+
+    stderr_thread, stderr_buf = _start_stderr_drain(proc.stderr)
+    timer = threading.Timer(timeout_seconds, lambda: (timed_out.set(), _terminate_proc(proc)))
+    timer.daemon = True
+    timer.start()
+    early_stop = False
+
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            if timed_out.is_set():
+                break
+            rel_text = raw_line.rstrip(b"\r\n").decode("utf-8", errors="surrogateescape")
+            rel = _normalize_rg_rel(checkout, folder, rel_text)
+            if not rel or not _glob_matches(rel, filt, case_sensitive=case_sensitive):
+                continue
+            name = rel if case_sensitive else rel.casefold()
+            base_name = name.rsplit("/", 1)[-1]
+            matching_states = [
+                st
+                for st in states
+                if not st["done"]
+                and (
+                    st["needle"] in name
+                    or fnmatch.fnmatchcase(name, st["needle"])
+                    or fnmatch.fnmatchcase(base_name, st["needle"])
+                )
+            ]
+            if not matching_states:
+                continue
+
+            allowed = checked_cache.get(rel)
+            if allowed is None:
+                try:
+                    path = checked_path(projects, checkout, checkout / rel)
+                    allowed = path.is_file()
+                except (OSError, PermissionError):
+                    allowed = False
+                checked_cache[rel] = allowed
+            if not allowed:
+                continue
+
+            for st in matching_states:
+                st["matches"].append({"path": rel})
+                if len(st["matches"]) >= st["wanted"]:
+                    st["done"] = True
+
+            if all(st["done"] for st in states):
+                early_stop = True
+                _terminate_proc(proc)
+                break
+
+        rc = proc.wait()
+        stderr_thread.join(timeout=1.0)
+        if not timed_out.is_set() and not early_stop and rc not in (0, 1):
+            raise _RgFallback(bytes(stderr_buf).decode("utf-8", errors="replace"))
+    finally:
+        timer.cancel()
+        _terminate_proc(proc)
+        stderr_thread.join(timeout=0.5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    return _finalize_batch_rg_results(states, checkout, timed_out.is_set(), is_text=False)
+
+
 def _batch_search_text_with_rg(
     rg_bin: str,
     projects,
@@ -628,7 +830,7 @@ def _batch_search_text_with_rg(
         "--max-columns",
         str(MAX_REGEX_LINE_CHARS),
         "--max-columns-preview",
-        *_rg_default_exclude_globs(checkout, folder, include_ignored),
+        *_rg_default_exclude_globs(checkout, folder, include_ignored, text_mode=True, filt=filt),
     ]
     if rg_threads is not None and rg_threads > 0:
         cmd.extend(["--threads", str(rg_threads)])
@@ -762,40 +964,7 @@ def _batch_search_text_with_rg(
                 except OSError:
                     pass
 
-    out: dict[int, dict] = {}
-    for st in states:
-        item = st["item"]
-        if timed_out.is_set() and not st["done"]:
-            out[st["idx"]] = {
-                "ok": False,
-                "query": item.query,
-                "mode": item.mode,
-                "under": item.under,
-                "error": "Search timed out; narrow the under path, glob, or query.",
-            }
-            continue
-        if item.group_by_file:
-            all_matches = sorted(
-                st["grouped"].values(),
-                key=lambda m: (m["path"], m["first_line"], m["first_column"]),
-            )
-        else:
-            all_matches = sorted(
-                st["matches"],
-                key=lambda m: (m["path"], m["line"], m["column"]),
-            )
-        page = all_matches[item.offset : item.offset + item.limit]
-        if not item.group_by_file and item.context_lines > 0 and page:
-            _attach_context_lines(checkout, page, item.context_lines)
-        out[st["idx"]] = {
-            "ok": True,
-            "query": item.query,
-            "mode": item.mode,
-            "under": item.under,
-            "matches": page,
-            "next_offset": item.offset + item.limit if len(all_matches) > item.offset + item.limit else None,
-        }
-    return out
+    return _finalize_batch_rg_results(states, checkout, timed_out.is_set(), is_text=True)
 
 
 def _read_quantifier(pattern: str, idx: int) -> tuple[bool, int]:
@@ -1251,7 +1420,7 @@ def add_search(mcp, projects):
                            project: str | None = None, worktree: str | None = None,
                            regex: bool = False, group_by_file: bool = False,
                            context_lines: Annotated[int, Field(ge=0, le=5)] = 0) -> dict:
-        """Search files or code text in a local project checkout including untracked files (在本机项目/本地代码里按文件名或关键词搜索，优先于云端工作区). `under` accepts a directory or a single file path. Name mode matches substring, glob, or regex (when regex=true); text mode finds literal or regex UTF-8 lines up to 4 MiB/file. Set group_by_file=true in text mode to aggregate one summary per matching file, or set context_lines (0–5) with group_by_file=false to include surrounding lines. Filter by under/glob. Without Git or outside a repository, walks the project using local .gitignore rules. Set include_ignored=true to also scan ignored outputs. Never follows symlinks."""
+        """Search files or code text in a local project checkout including untracked files (在本机项目/本地代码里按文件名或关键词搜索，优先于云端工作区). `under` accepts a directory or a single file path. Name mode matches substring, glob, or regex (when regex=true); text mode finds literal or regex UTF-8 lines up to 4 MiB/file. Set group_by_file=true in text mode to aggregate one summary per matching file, or set context_lines (0–5) with group_by_file=false to include surrounding lines. Filter by under/glob; in multi-repo workspaces (when subrepos is non-empty), pass under='<subrepo>' or a narrow glob (e.g. '*.java') whenever possible for much faster scans. Without Git or outside a repository, walks the project using local .gitignore rules. Set include_ignored=true to also scan ignored outputs. Never follows symlinks."""
         return await asyncio.to_thread(
             search, projects, project, worktree, mode, query, under, glob,
             case_sensitive, include_ignored, offset, limit, regex, group_by_file, context_lines,
@@ -1263,7 +1432,7 @@ def add_search(mcp, projects):
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict:
-        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–5), and limit. Returns per-query matches without failing the whole batch on one invalid pattern."""
+        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–5), and limit. In multi-repo workspaces, prefer under='<subrepo>' or a specific glob over whole-workspace scans. Returns per-query matches without failing the whole batch on one invalid pattern."""
         _, _, checkout = projects.select(project, worktree)
         batch_deadline = time.monotonic() + BATCH_TOTAL_TIMEOUT
         sem = asyncio.Semaphore(BATCH_CONCURRENCY)
@@ -1319,13 +1488,14 @@ def add_search(mcp, projects):
                     }
 
         pending_singles: list[tuple[int, SearchQuery]] = []
-        grouped_batches: dict[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]] = {}
+        grouped_text: dict[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]] = {}
+        grouped_name: dict[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]] = {}
         rg_bin = find_rg() if search is _ORIG_SEARCH else None
 
         if rg_bin and len(queries) > 1:
             for idx, item in enumerate(queries):
                 if (
-                    item.mode == "text"
+                    item.mode in ("text", "name")
                     and not item.regex
                     and "\n" not in item.query
                     and "\r" not in item.query
@@ -1337,20 +1507,29 @@ def add_search(mcp, projects):
                         continue
                     if folder.is_dir():
                         key = (folder, item.glob, item.case_sensitive, item.include_ignored)
-                        grouped_batches.setdefault(key, []).append((idx, item))
+                        target_map = grouped_text if item.mode == "text" else grouped_name
+                        target_map.setdefault(key, []).append((idx, item))
                         continue
                 pending_singles.append((idx, item))
         else:
             pending_singles = list(enumerate(queries))
 
-        merged_groups: list[tuple[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]]] = []
-        for key, group_items in grouped_batches.items():
-            if len(group_items) >= 2:
-                merged_groups.append((key, group_items))
-            else:
-                pending_singles.extend(group_items)
+        merged_text_groups: list[tuple[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]]] = []
+        merged_name_groups: list[tuple[tuple[Path, str, bool, bool], list[tuple[int, SearchQuery]]]] = []
+        for target_groups, merged_list in (
+            (grouped_text, merged_text_groups),
+            (grouped_name, merged_name_groups),
+        ):
+            for key, group_items in target_groups.items():
+                if len(group_items) >= 2:
+                    merged_list.append((key, group_items))
+                else:
+                    pending_singles.extend(group_items)
 
-        async def run_merged(key: tuple[Path, str, bool, bool], group_items: list[tuple[int, SearchQuery]]) -> None:
+        total_tasks = len(merged_text_groups) + len(merged_name_groups) + len(pending_singles)
+        merged_rg_threads = BATCH_SINGLE_RG_THREADS if total_tasks == 1 else BATCH_RG_THREADS
+
+        async def run_merged(runner, key: tuple[Path, str, bool, bool], group_items: list[tuple[int, SearchQuery]]) -> None:
             folder, glob_str, case_sensitive, include_ignored = key
             async with sem:
                 remaining = batch_deadline - time.monotonic()
@@ -1366,7 +1545,7 @@ def add_search(mcp, projects):
                     return
                 try:
                     merged_out = await asyncio.to_thread(
-                        _batch_search_text_with_rg,
+                        runner,
                         rg_bin,
                         projects,
                         checkout,
@@ -1376,7 +1555,7 @@ def add_search(mcp, projects):
                         case_sensitive,
                         include_ignored,
                         timeout_seconds=min(BATCH_QUERY_TIMEOUT, remaining),
-                        rg_threads=BATCH_RG_THREADS,
+                        rg_threads=merged_rg_threads,
                     )
                     for idx, res in merged_out.items():
                         results[idx] = res
@@ -1396,7 +1575,8 @@ def add_search(mcp, projects):
             await asyncio.gather(*(run_one(idx, item) for idx, item in group_items))
 
         await asyncio.gather(
-            *(run_merged(key, group_items) for key, group_items in merged_groups),
+            *(run_merged(_batch_search_text_with_rg, key, group_items) for key, group_items in merged_text_groups),
+            *(run_merged(_batch_search_name_with_rg, key, group_items) for key, group_items in merged_name_groups),
             *(run_one(idx, item) for idx, item in pending_singles),
         )
         return {"checkout": str(checkout), "results": results}
