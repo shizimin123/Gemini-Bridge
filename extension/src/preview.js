@@ -47,15 +47,6 @@ const transport = {
         supported: ["en", "zh-CN"],
       },
     }),
-  checkUpdate: () =>
-    Promise.resolve({
-      ok: true,
-      currentVersion: "0.2.0",
-      latestVersion: "0.2.0",
-      hasUpdate: false,
-      repoUrl: "https://github.com/Sword-New-New/Gemini-Bridge",
-      releaseUrl: "https://github.com/Sword-New-New/Gemini-Bridge/releases/latest",
-    }),
 };
 
 const overlay = mountGeminiBridgeOverlay({

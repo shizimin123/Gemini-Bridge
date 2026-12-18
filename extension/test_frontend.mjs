@@ -2997,7 +2997,7 @@ function makeDoc(...cards) {
   assert.equal(lisaPicked, 1, "应点击到真正弹出的 Linux Files Lisa 连接项");
 }
 
-// 13. 仓库版本更新检查与提醒（semver 比较 + 底栏小红点 + 设置抽屉横幅 + 暂不提醒 + 手动重查）
+// 13. 已移除仓库版本更新检查：挂载后不请求检查更新、不展示更新横幅/红点，仅显示本地版本号
 {
   assert.equal(compareReleaseVersions("0.1.3", "0.1.2"), 1);
   assert.equal(compareReleaseVersions("v0.1.2", "0.1.2"), 0);
@@ -3011,9 +3011,7 @@ function makeDoc(...cards) {
   globalThis.window.location = { pathname: "/app/update-test" };
   globalThis.location = globalThis.window.location;
 
-  let dismissedVer = "";
   let checkCalls = 0;
-  let lastForce = false;
   const updDash = {
     service: { state: "ready", origin: "https://bridge.local" },
     enforcement: "active",
@@ -3036,61 +3034,27 @@ function makeDoc(...cards) {
       getDashboard: async () => updDash,
       listApprovals: async () => ({ items: [] }),
       listActivity: async () => ({ items: [], nextCursor: null }),
-      checkUpdate: async (force = false) => {
+      checkUpdate: async () => {
         checkCalls += 1;
-        lastForce = Boolean(force);
-        return {
-          ok: true,
-          currentVersion: "0.1.2",
-          latestVersion: "0.1.3",
-          latestTag: "v0.1.3",
-          hasUpdate: true,
-          repoUrl: "https://github.com/Sword-New-New/Gemini-Bridge",
-          releaseUrl: "https://github.com/Sword-New-New/Gemini-Bridge/releases/tag/v0.1.3",
-          summary: "新增中途插话与实时工具摘要",
-        };
-      },
-      getDismissedUpdateVersion: async () => dismissedVer,
-      setDismissedUpdateVersion: async (v) => {
-        dismissedVer = v;
+        return { ok: true, hasUpdate: true, latestVersion: "9.9.9" };
       },
     },
     shadowMode: "open",
   });
 
   await new Promise((r) => setTimeout(r, 40));
-  assert.ok(checkCalls >= 1, "挂载后应自动触发仓库版本检查");
+  assert.equal(checkCalls, 0, "移除版本检查后挂载时不应自动发起检查请求");
   const updBottom = updDoc.querySelector('[data-gemini-bridge-host="bottom"]')._shadow;
   const updTop = updDoc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
   const settingsBtn = updBottom.querySelector('[data-action="open-settings"]');
-  assert.equal(settingsBtn?.getAttribute("data-has-update"), "true", "有新版本时设置按钮应标记 data-has-update");
-  assert.ok(settingsBtn?.querySelector(".gb-update-dot"), "有新版本时设置按钮应展示轻量更新圆点");
+  assert.equal(settingsBtn?.getAttribute("data-has-update"), null, "设置按钮不应展示 data-has-update");
+  assert.equal(settingsBtn?.querySelector(".gb-update-dot"), null, "设置按钮不应展示更新圆点");
 
   updOverlay.openDrawer("settings");
-  const banner = updTop.querySelector('[data-section="repo-update-banner"]');
-  assert.ok(banner && banner.textContent.includes("v0.1.3"), "打开设置抽屉应在顶部展示新版本更新横幅");
-  assert.ok(
-    updTop.querySelector('[data-action="open-release"]')?.getAttribute("href")?.includes("/releases/tag/v0.1.3"),
-    "更新按钮应指向 GitHub Release 页面"
-  );
+  assert.equal(updTop.querySelector('[data-section="repo-update-banner"]'), null, "设置抽屉顶部不应展示更新横幅");
+  assert.equal(updTop.querySelector('[data-action="check-repo-update"]'), null, "设置抽屉底部不应展示检查更新按钮");
   const foot = updTop.querySelector('[data-section="repo-version-footer"]');
-  assert.ok(foot && foot.textContent.includes("v0.1.2"), "设置抽屉底部应展示当前版本与手动检查入口");
-
-  // 点击「暂不提醒」后隐藏横幅与底栏更新点
-  updTop.querySelector('[data-action="dismiss-update"]').click();
-  assert.equal(dismissedVer, "0.1.3", "暂不提醒应持久化忽略的版本号");
-  assert.equal(updTop.querySelector('[data-section="repo-update-banner"]'), null, "忽略后横幅应消失");
-  assert.equal(
-    updBottom.querySelector('[data-action="open-settings"]')?.querySelector(".gb-update-dot"),
-    null,
-    "忽略后底栏更新圆点应隐藏"
-  );
-
-  // 点击「检查更新」应强制刷新并重新展示更新横幅
-  updTop.querySelector('[data-action="check-repo-update"]').click();
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(lastForce, true, "手动点击检查更新应传 force=true 绕过缓存");
-  assert.ok(updTop.querySelector('[data-section="repo-update-banner"]'), "手动查到新版本应重新显示更新横幅");
+  assert.ok(foot && foot.textContent.includes("v0.1.2"), "设置抽屉底部应保留展示本地静态版本号");
 
   updOverlay.destroy();
 }
@@ -4447,7 +4411,7 @@ function makeDoc(...cards) {
     assert.ok(panelSrc.includes("info?.tunnelWarning"), "panel.js 应渲染 desktop tunnelWarning 横幅");
     assert.ok(panelSrc.includes("if (document.hidden || state.loading) return;"), "panel.js ensureRunningPoll 应守卫 document.hidden 与 state.loading");
     const previewSrc = fs.readFileSync(path.join(srcDir, "preview.js"), "utf8");
-    for (const stub of ["removeWorkspace", "stopCall", "chatTicket", "resolveFileCard", "revealFileCard", "setLanguage", "checkUpdate"]) {
+    for (const stub of ["removeWorkspace", "stopCall", "chatTicket", "resolveFileCard", "revealFileCard", "setLanguage"]) {
       assert.ok(previewSrc.includes(`${stub}:`), `preview.js 应包含 ${stub} transport stub`);
     }
     const previewHtml = fs.readFileSync(path.join(srcDir, "preview.html"), "utf8");

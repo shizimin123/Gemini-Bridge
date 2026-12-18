@@ -41,7 +41,6 @@
 
   const CONNECTION_ID_KEY = "gemini_bridge_preferred_connection_id";
   const CONNECTOR_NAME_KEY = "gemini_bridge_connector_name";
-  const DISMISSED_UPDATE_KEY = "gemini_bridge_dismissed_update_v1";
 
   function storageGetRaw(key, fallback) {
     const area = ext?.storage?.local;
@@ -150,9 +149,6 @@
       }),
     setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
     setSessionProject: (cid, path, project) => sendOp("session.project", { cid, path, project }),
-    checkUpdate: (force = false) => sendOp("update.check", { force: Boolean(force) }),
-    getDismissedUpdateVersion: () => storageGetRaw(DISMISSED_UPDATE_KEY, "").then((v) => String(v ?? "").trim()),
-    setDismissedUpdateVersion: (value) => storageSetRaw(DISMISSED_UPDATE_KEY, String(value ?? "").trim()),
     openSidebar: () => sendOp("sidebar.open").catch(() => ({ opened: false })),
     setLanguage: (lang) => sendOp("prefs.setLanguage", { lang }),
     preferredConnectionId: await storageGetRaw(CONNECTION_ID_KEY, ""),
