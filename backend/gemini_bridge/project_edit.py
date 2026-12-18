@@ -23,6 +23,7 @@ MAX_FILE = 8 * 1024 * 1024
 RESPONSE_LIMIT = 48_000
 WRITE_FILE_LIMIT = 96 * 1024
 WRITE_BATCH_LIMIT = 256 * 1024
+START_LINE_DRIFT_LINES = 50
 _writers = threading.Lock()
 
 
@@ -165,7 +166,7 @@ def _leading_ws(line):
     return line[:len(line) - len(line.lstrip(" \t"))]
 
 
-def _find_indented_block_matches(original, offsets, needle, start_line=None, *, limit=None):
+def _find_indented_block_matches(original, offsets, needle, start_line=None, *, limit=None, line_range=None):
     if not needle.strip():
         return []
     has_trailing_nl = needle.endswith("\n")
@@ -186,7 +187,13 @@ def _find_indented_block_matches(original, offsets, needle, start_line=None, *, 
         return []
     needle_rel = [ws[len(needle_base):] for ws in needle_indents]
 
-    if start_line is not None:
+    if line_range is not None:
+        lo_idx = max(0, line_range[0] - 1)
+        hi_idx = min(len(lines) - win, line_range[1] - 1)
+        if lo_idx > hi_idx:
+            return []
+        idx_range = range(lo_idx, hi_idx + 1)
+    elif start_line is not None:
         if start_line < 1 or start_line - 1 > len(lines) - win:
             return []
         idx_range = (start_line - 1,)
@@ -316,6 +323,16 @@ def _closest_lines_hint(original, offsets, needle, exact_pattern, fallback_patte
     return ""
 
 
+def _unique_match_in_range(pat, text, beg_pos, end_pos):
+    first = pat.search(text, beg_pos)
+    if not first or first.start() >= end_pos:
+        return None, False
+    second = pat.search(text, first.start() + 1)
+    if second and second.start() < end_pos:
+        return None, True
+    return first, False
+
+
 def make_edit(original, edits, *, include_hints=True):
     offsets = [0] + [m.end() for m in re.finditer("\n", original)]
     spans = []
@@ -376,6 +393,33 @@ def make_edit(original, edits, *, include_hints=True):
                     replacement_text = reindented
                 else:
                     indented_mismatch_line = cand_line
+        if span_start is None and indented_mismatch_line is None and edit.start_line is not None:
+            # 行号常因前面小改出现几行偏移；仅在 ±50 行窗口内存在唯一匹配时自动纠偏。
+            win_lo = max(1, edit.start_line - START_LINE_DRIFT_LINES)
+            win_hi = min(len(offsets), edit.start_line + START_LINE_DRIFT_LINES)
+            win_beg = offsets[win_lo - 1]
+            win_end = offsets[win_hi] if win_hi < len(offsets) else len(original)
+            drift_match, drift_amb = _unique_match_in_range(pattern, original, win_beg, win_end)
+            if drift_match:
+                span_start, span_end = drift_match.start(), drift_match.end()
+            elif not drift_amb:
+                fb = fallback if fallback is not None else _trailing_ws_pattern(needle)
+                if fb is not None:
+                    drift_match, drift_amb = _unique_match_in_range(fb, original, win_beg, win_end)
+                    if drift_match:
+                        span_start, span_end = drift_match.start(), drift_match.end()
+                if span_start is None and not drift_amb:
+                    drift_indented = _find_indented_block_matches(
+                        original, offsets, needle, line_range=(win_lo, win_hi), limit=2
+                    )
+                    if len(drift_indented) == 1:
+                        cand_start, cand_end, cand_line, needle_base, cand_base = drift_indented[0]
+                        reindented = _reindent_replacement(edit.new_text, needle_base, cand_base)
+                        if reindented is not None:
+                            span_start, span_end = cand_start, cand_end
+                            replacement_text = reindented
+                        else:
+                            indented_mismatch_line = cand_line
         if span_start is None:
             if indented_mismatch_line is not None:
                 hint = (

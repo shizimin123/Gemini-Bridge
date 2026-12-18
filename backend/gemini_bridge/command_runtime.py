@@ -127,6 +127,38 @@ async def signal_tree(pid, sig):
         await command.wait()
 
 
+def _decode_output(data: bytes) -> str:
+    """优先按 UTF-8 解码，Windows 混合/本地页输出回落 CP936/MBCS 避免中文系统报错乱码。"""
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if os.name != "nt":
+            return data.decode("utf-8", "replace")
+        parts: list[str] = []
+        for line in data.splitlines(keepends=True):
+            try:
+                parts.append(line.decode("utf-8"))
+            except UnicodeDecodeError:
+                try:
+                    parts.append(line.decode("mbcs"))
+                except UnicodeDecodeError:
+                    parts.append(line.decode("utf-8", "replace"))
+        return "".join(parts)
+
+
+def _format_spawn_error(exc: OSError) -> Exception | None:
+    if os.name == "nt" and getattr(exc, "winerror", None) == 786:
+        return PermissionError(
+            "Windows endpoint security policy blocked starting the command shell "
+            "(WinError 786: 管理员用策略规则限制了进程启动). "
+            "This is not a command syntax error; please check local security software "
+            "(e.g. Tianqing/EDR) process-creation rules or allowlist Gemini Bridge and PowerShell child execution."
+        )
+    return None
+
+
 class CommandResult(BaseModel):
     job_id: str
     project: str
@@ -172,11 +204,11 @@ class Job:
             compiled_filter = _compile_search_pattern(filter_pattern, regex=filter_regex, case_sensitive=False)
 
         if mode == "head":
-            out = self.stdout[:tail_bytes].decode("utf-8", "replace")
-            err = self.stderr[:tail_bytes].decode("utf-8", "replace")
+            out = _decode_output(self.stdout[:tail_bytes])
+            err = _decode_output(self.stderr[:tail_bytes])
         else:
-            out = self.stdout[-tail_bytes:].decode("utf-8", "replace")
-            err = self.stderr[-tail_bytes:].decode("utf-8", "replace")
+            out = _decode_output(self.stdout[-tail_bytes:])
+            err = _decode_output(self.stderr[-tail_bytes:])
 
         truncated_failure = (
             self.done.is_set()
@@ -184,8 +216,8 @@ class Job:
             and (len(self.stdout) > tail_bytes or len(self.stderr) > tail_bytes)
         )
         need_full = mode == "errors" or truncated_failure or compiled_filter is not None
-        full_out = self.stdout.decode("utf-8", "replace") if need_full else ""
-        full_err = self.stderr.decode("utf-8", "replace") if need_full else ""
+        full_out = _decode_output(self.stdout) if need_full else ""
+        full_err = _decode_output(self.stderr) if need_full else ""
 
         error_highlights = None
         if mode == "errors":
@@ -252,11 +284,22 @@ class CommandJobs:
                 # Register the spawned process even if cancellation arrives during startup.
                 with anyio.CancelScope(shield=True):
                     try:
-                        proc = await asyncio.create_subprocess_exec(
-                            *argv, cwd=cwd, env=env, **options,
-                            stdin=asyncio.subprocess.DEVNULL,
-                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                        )
+                        if handle is not None and getattr(handle, "direct", False):
+                            from . import windows_jobs
+                            proc = windows_jobs.spawn_direct_process(argv, cwd=cwd, env=env, handle=handle)
+                        else:
+                            proc = await asyncio.create_subprocess_exec(
+                                *argv, cwd=cwd, env=env, **options,
+                                stdin=asyncio.subprocess.DEVNULL,
+                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                            )
+                    except OSError as exc:
+                        if handle is not None:
+                            handle.close()
+                        formatted = _format_spawn_error(exc)
+                        if formatted is not None:
+                            raise formatted from exc
+                        raise
                     except BaseException:
                         if handle is not None:
                             handle.close()
@@ -274,9 +317,11 @@ class CommandJobs:
                             raise
             finally:
                 self.starting -= 1
-            if not background:
-                with anyio.move_on_after(timeout):
-                    await job.done.wait()
+            # background=True 也短等 1.5s（Windows PowerShell 启动约 0.7s），使秒崩错误立刻以 failed 返回。
+            early_wait = 1.5 if os.name == "nt" else 0.8
+            wait_for = timeout if not background else min(timeout, early_wait)
+            with anyio.move_on_after(wait_for):
+                await job.done.wait()
             await anyio.lowlevel.checkpoint_if_cancelled()
             return job.result()
         except asyncio.CancelledError:
@@ -329,11 +374,16 @@ class CommandJobs:
             job.stderr.extend(str(exc).encode("utf-8", "replace"))
         finally:
             if not drains.done():
+                if job.windows_job is not None:
+                    with contextlib.suppress(Exception):
+                        job.windows_job.terminate()
                 drains.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await drains
             if job.windows_job is not None:
                 job.windows_job.close()
+            if hasattr(job.proc, "close"):
+                job.proc.close()
             job.finished = time.monotonic()
             job.done.set()
             finished = [key for key, value in self.jobs.items() if value.done.is_set()]

@@ -256,7 +256,10 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_patch_error_hints_respect_read_permission_boundary(self):
         src = self.checkout / "code.py"
-        content = "line1 = 1\ndef compute(value):\n    return value + 1\nline4 = 4\n"
+        content = (
+            "line1 = 1\ndef compute(value):\n    return value + 1\nline4 = 4\n"
+            + "".join(f"pad_{i} = {i}\n" for i in range(60))
+        )
         src.write_bytes(content.encode("utf-8"))
         current_sha = sha(content)
 
@@ -276,12 +279,12 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
                 expected_sha256=current_sha,
                 edits=[{"old_text": "def compute(value):\n    return value + 99", "new_text": "pass"}],
             )
-        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 2 instead of start_line 4"):
+        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 2 instead of start_line 60"):
             await self.call(
                 "apply_patch",
                 path="code.py",
                 expected_sha256=current_sha,
-                edits=[{"old_text": "def compute(value):", "new_text": "def compute(x):", "start_line": 4}],
+                edits=[{"old_text": "def compute(value):", "new_text": "def compute(x):", "start_line": 60}],
             )
 
         # With read="ask", write="ask": preview must NOT leak current sha256 or file snippets
@@ -417,11 +420,11 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
                 }],
             )
 
-        # Indented match elsewhere is also reported when start_line is wrong
+        # Indented match outside the ±50 drift window is reported when start_line is far off
         ind = self.checkout / "ind_hint.py"
-        ind_content = "top = 1\n    if ok:\n        run()\n"
+        ind_content = "".join(f"pad_{i} = {i}\n" for i in range(60)) + "top = 1\n    if ok:\n        run()\n"
         ind.write_bytes(ind_content.encode("utf-8"))
-        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 2 instead of start_line 1"):
+        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 62 instead of start_line 1"):
             await self.call(
                 "apply_patch",
                 path="ind_hint.py",
@@ -434,7 +437,7 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
             )
 
         # Double-escaped literal \n in old_text is diagnosed without silently mutating code
-        with self.assertRaisesRegex(ValueError, r'literal "\\n" escapes.*line\(s\) 2'):
+        with self.assertRaisesRegex(ValueError, r'literal "\\n" escapes.*line\(s\) 62'):
             await self.call(
                 "apply_patch",
                 path="ind_hint.py",
@@ -457,7 +460,50 @@ class BatchProjectFileTests(unittest.IsolatedAsyncioTestCase):
                     "new_text": "    if ok:\n        stop()",
                 }],
             )
-        self.assertNotIn("line(s) 2", str(escaped_err.exception))
+        self.assertNotIn("line(s) 62", str(escaped_err.exception))
+
+    async def test_patch_start_line_drift_recovery_and_limits(self):
+        self.policy(read="allow", write="allow")
+        drift = self.checkout / "drift.py"
+        content = (
+            "".join(f"filler_{i} = {i}\n" for i in range(1, 20))
+            + "def exact_fn():\n    return 1\n"
+            + "    if nested_ok:\n        call_one()\n"
+            + "dup = 'same'\n"
+            + "other = 2\n"
+            + "dup = 'same'\n"
+            + "".join(f"tail_{i} = {i}\n" for i in range(1, 70))
+            + "far_target = 99\n"
+        )
+        drift.write_bytes(content.encode("utf-8"))
+
+        # Exact match 6 lines off within ±50 auto-recovers
+        after = project_edit.make_edit(
+            content,
+            [project_edit.Edit(old_text="def exact_fn():\n    return 1", new_text="def exact_fn():\n    return 2", start_line=14)],
+        )
+        self.assertIn("return 2", after)
+
+        # Indented match 5 lines off within ±50 auto-recovers with target indentation
+        after_ind = project_edit.make_edit(
+            content,
+            [project_edit.Edit(old_text="if nested_ok:\n    call_one()", new_text="if nested_ok:\n    call_two()", start_line=27)],
+        )
+        self.assertIn("    if nested_ok:\n        call_two()", after_ind)
+
+        # Ambiguous match inside ±50 window does not guess
+        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 24, 26 instead of start_line 25"):
+            project_edit.make_edit(
+                content,
+                [project_edit.Edit(old_text="dup = 'same'", new_text="dup = 'changed'", start_line=25)],
+            )
+
+        # Match beyond ±50 window still raises
+        with self.assertRaisesRegex(ValueError, r"Found match at line\(s\) 96 instead of start_line 20"):
+            project_edit.make_edit(
+                content,
+                [project_edit.Edit(old_text="far_target = 99", new_text="far_target = 100", start_line=20)],
+            )
 
     async def test_patch_indented_replacement_mismatch_hint_and_nul_guard(self):
         self.policy(read="allow", write="allow")

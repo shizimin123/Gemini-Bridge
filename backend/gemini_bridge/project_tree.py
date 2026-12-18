@@ -16,7 +16,7 @@ from itertools import chain
 from typing import Annotated, Literal
 
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pathspec import GitIgnoreSpec
 from .project_registry import git
 from .platform_files import pin_parents, open_read, validate_windows_path
@@ -1406,9 +1406,17 @@ class SearchQuery(BaseModel, extra="forbid"):
     include_ignored: bool = False
     regex: bool = False
     group_by_file: bool = True
-    context_lines: Annotated[int, Field(ge=0, le=5)] = 0
+    context_lines: Annotated[int, Field(ge=0, le=20)] = 0
     offset: Annotated[int, Field(ge=0)] = 0
     limit: Annotated[int, Field(ge=1, le=60)] = 20
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_pattern_alias(cls, data):
+        if isinstance(data, dict) and "query" not in data and "pattern" in data:
+            data = dict(data)
+            data["query"] = data.pop("pattern")
+        return data
 
 
 def add_search(mcp, projects):
@@ -1419,8 +1427,8 @@ def add_search(mcp, projects):
                            offset: Annotated[int, Field(ge=0)] = 0, limit: Annotated[int, Field(ge=1, le=120)] = 40,
                            project: str | None = None, worktree: str | None = None,
                            regex: bool = False, group_by_file: bool = False,
-                           context_lines: Annotated[int, Field(ge=0, le=5)] = 0) -> dict:
-        """Search files or code text in a local project checkout including untracked files (在本机项目/本地代码里按文件名或关键词搜索，优先于云端工作区). `under` accepts a directory or a single file path. Name mode matches substring, glob, or regex (when regex=true); text mode finds literal or regex UTF-8 lines up to 4 MiB/file. Set group_by_file=true in text mode to aggregate one summary per matching file, or set context_lines (0–5) with group_by_file=false to include surrounding lines. Filter by under/glob; in multi-repo workspaces (when subrepos is non-empty), pass under='<subrepo>' or a narrow glob (e.g. '*.java') whenever possible for much faster scans. Without Git or outside a repository, walks the project using local .gitignore rules. Set include_ignored=true to also scan ignored outputs. Never follows symlinks."""
+                           context_lines: Annotated[int, Field(ge=0, le=20)] = 0) -> dict:
+        """Search files or code text in a local project checkout including untracked files (在本机项目/本地代码里按文件名或关键词搜索，优先于云端工作区). `under` accepts a directory or a single file path. Name mode matches substring, glob, or regex (when regex=true); text mode finds literal or regex UTF-8 lines up to 4 MiB/file. Set group_by_file=true in text mode to aggregate one summary per matching file, or set context_lines (0–20) with group_by_file=false to include surrounding lines. Filter by under/glob; in multi-repo workspaces (when subrepos is non-empty), pass under='<subrepo>' or a narrow glob (e.g. '*.java') whenever possible for much faster scans. Without Git or outside a repository, walks the project using local .gitignore rules. Set include_ignored=true to also scan ignored outputs. Never follows symlinks."""
         return await asyncio.to_thread(
             search, projects, project, worktree, mode, query, under, glob,
             case_sensitive, include_ignored, offset, limit, regex, group_by_file, context_lines,
@@ -1432,7 +1440,7 @@ def add_search(mcp, projects):
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict:
-        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–5), and limit. In multi-repo workspaces, prefer under='<subrepo>' or a specific glob over whole-workspace scans. Returns per-query matches without failing the whole batch on one invalid pattern."""
+        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–20), and limit. In multi-repo workspaces, prefer under='<subrepo>' or a specific glob over whole-workspace scans. Returns per-query matches without failing the whole batch on one invalid pattern."""
         _, _, checkout = projects.select(project, worktree)
         batch_deadline = time.monotonic() + BATCH_TOTAL_TIMEOUT
         sem = asyncio.Semaphore(BATCH_CONCURRENCY)

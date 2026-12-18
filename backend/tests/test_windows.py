@@ -81,6 +81,42 @@ class WindowsPolicies(unittest.TestCase):
              patch("gemini_bridge.windows_jobs.shutil.which", side_effect=[None, r"C:\Windows\System32\powershell.exe"]):
             self.assertEqual(_resolve_powershell(), r"C:\Windows\System32\powershell.exe")
 
+    def test_decode_output_winerror_786_and_describe_tails(self):
+        from types import SimpleNamespace
+        from gemini_bridge.command_runtime import _decode_output, _format_spawn_error
+        from gemini_bridge.permission_engine import Permissions
+
+        utf8_bytes = "正常输出 UTF-8\n".encode("utf-8")
+        self.assertEqual(_decode_output(utf8_bytes), "正常输出 UTF-8\n")
+
+        gbk_mixed = utf8_bytes + "管理员用策略规则限制了访问。\n".encode("gbk")
+        with patch("gemini_bridge.command_runtime.os.name", "nt"):
+            decoded = _decode_output(gbk_mixed)
+        if os.name == "nt":
+            self.assertIn("管理员用策略规则限制了访问", decoded)
+            self.assertIn("正常输出 UTF-8", decoded)
+
+        err786 = OSError("blocked")
+        err786.winerror = 786
+        with patch("gemini_bridge.command_runtime.os.name", "nt"):
+            formatted = _format_spawn_error(err786)
+        self.assertIsInstance(formatted, PermissionError)
+        self.assertIn("WinError 786", str(formatted))
+
+        status, log = Permissions.describe(SimpleNamespace(
+            isError=False,
+            structuredContent={"state": "failed", "exit_code": 1, "stderr_tail": "err-tail", "stdout_tail": "out-tail"},
+        ))
+        self.assertEqual(status, "failed")
+        self.assertEqual(log, "err-tail")
+
+        status2, log2 = Permissions.describe(SimpleNamespace(
+            isError=False,
+            structuredContent={"state": "succeeded", "exit_code": 0, "stderr_tail": "", "stdout_tail": "only-stdout"},
+        ))
+        self.assertEqual(status2, "succeeded")
+        self.assertEqual(log2, "only-stdout")
+
 
 @unittest.skipUnless(os.name == "nt", "requires Windows")
 class WindowsRuntime(unittest.TestCase):
@@ -295,20 +331,117 @@ class WindowsRuntime(unittest.TestCase):
         with patch("gemini_bridge.windows_jobs._resolve_powershell", return_value=r"C:\Windows\System32\powershell.exe"):
             handle, wrapped = powershell_job("Write-Output 'ok'")
             try:
+                self.assertTrue(handle.direct)
+                self.assertEqual(wrapped[0], r"C:\Windows\System32\powershell.exe")
+                self.assertNotIn("gemini_bridge.windows_jobs", wrapped)
                 self.assertNotIn("gemini_bridge.windows_shell", wrapped)
                 self.assertNotIn("--join-shell", wrapped[-1])
+                self.assertNotIn("FromBase64String", wrapped[-1])
                 self.assertIsNone(handle.temp_path)
             finally:
                 handle.close()
 
+            curly_handle, curly_wrapped = powershell_job("Write-Output 'a\u2019b'")
+            try:
+                self.assertIsNotNone(curly_handle.temp_path)
+                self.assertNotIn("FromBase64String", curly_wrapped[-1])
+            finally:
+                curly_handle.close()
+
         with patch("gemini_bridge.windows_jobs._resolve_powershell", return_value=r"C:\Program Files\PowerShell\7\pwsh.exe"):
             handle, wrapped = powershell_job("Write-Output 'ok'")
             try:
+                self.assertFalse(handle.direct)
                 self.assertIn("gemini_bridge.windows_shell", wrapped)
                 self.assertIn("--join-shell", wrapped[-1])
                 self.assertIsNone(handle.temp_path)
             finally:
                 handle.close()
+
+    def test_direct_process_background_early_exit_and_tree_stop(self):
+        import win32api
+        import win32con
+        import win32event
+        import win32job
+        from contextlib import ExitStack
+        from gemini_bridge.command_runtime import CommandJobs
+
+        async def run(cwd):
+            jobs = CommandJobs()
+            try:
+                t0 = time.monotonic()
+                with patch.dict(os.environ, {"GEMINI_BRIDGE_WINDOWS_SHELL": "cmd"}):
+                    fast_fail = await jobs.run("echo boom 1>&2 & exit /b 9", cwd, "owner", "project", 15, True)
+                self.assertEqual(fast_fail.state, "failed")
+                self.assertEqual(fast_fail.exit_code, 9)
+                self.assertIn("boom", fast_fail.stderr_tail)
+                self.assertLess(time.monotonic() - t0, 5.0)
+
+                (cwd / "child.py").write_text(
+                    "import os, time; from pathlib import Path; Path('child.pid').write_text(str(os.getpid())); "
+                    "time.sleep(4); Path('child-late').touch()", encoding="utf-8")
+                python = sys.executable.replace("'", "''")
+                script = (
+                    "[IO.File]::WriteAllText((Join-Path $pwd 'shell.pid'), [string]$PID); "
+                    f"& '{python}' child.py; Set-Content shell-late late"
+                )
+                result = await jobs.run(script, cwd, "owner", "project", 1, True)
+                job = jobs.lookup(result.job_id, "owner")
+                async with asyncio.timeout(20):
+                    while not (cwd / "child.pid").is_file():
+                        self.assertFalse(job.done.is_set(), job.result().stderr_tail)
+                        await asyncio.sleep(.03)
+                with ExitStack() as handles:
+                    processes = []
+                    for label in ("shell", "child"):
+                        pid = int((cwd / (label + ".pid")).read_text())
+                        process = win32api.OpenProcess(
+                            win32con.SYNCHRONIZE | win32con.PROCESS_QUERY_INFORMATION, False, pid
+                        )
+                        handles.callback(process.Close)
+                        self.assertTrue(win32job.IsProcessInJob(process, job.windows_job.job), label)
+                        processes.append(process)
+                    self.assertEqual((await jobs.stop(job, "interrupted")).state, "interrupted")
+                    for process in processes:
+                        self.assertEqual(win32event.WaitForSingleObject(process, 0), win32event.WAIT_OBJECT_0)
+                await asyncio.sleep(3.1)
+                self.assertFalse(list(cwd.glob("*-late")))
+            finally:
+                await jobs.shutdown()
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(run(Path(folder)))
+
+    def test_windows_cmd_shell_option(self):
+        from gemini_bridge.command_runtime import CommandJobs
+        from gemini_bridge.windows_jobs import powershell_job
+
+        async def run(cwd):
+            jobs = CommandJobs()
+            try:
+                with patch.dict(os.environ, {"GEMINI_BRIDGE_WINDOWS_SHELL": "cmd"}):
+                    handle, argv = powershell_job("echo cmd-ok")
+                    try:
+                        self.assertTrue(handle.direct)
+                        self.assertTrue(os.path.basename(argv[0]).casefold().startswith("cmd"))
+                    finally:
+                        handle.close()
+
+                    res = await jobs.run("echo cmd-ok", cwd, "owner", "project", 15, False)
+                    self.assertEqual(res.exit_code, 0, res.stderr_tail)
+                    self.assertIn("cmd-ok", res.stdout_tail)
+
+                    # 多行脚本自动回落 PowerShell 执行
+                    ml_handle, ml_argv = powershell_job("Write-Output 'ps-one'\nWrite-Output 'ps-two'")
+                    try:
+                        self.assertIn("powershell", os.path.basename(ml_argv[0]).casefold())
+                    finally:
+                        ml_handle.close()
+            finally:
+                await jobs.shutdown()
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(run(Path(folder)))
 
     def test_powershell_long_command_runs_and_cleans_temp_file(self):
         from gemini_bridge.command_runtime import CommandJobs

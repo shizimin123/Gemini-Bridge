@@ -135,12 +135,16 @@ def _validate_args(args: list[str], blocked: tuple[Path, ...], *, subcommand: st
         elif arg == "--":
             after_double_dash = True
         else:
-            if any(
+            # git grep 位于子命令后的 -c 表示 --count（计数），而非顶层 git -c 配置覆盖。
+            if not (subcommand == "grep" and arg == "-c") and any(
                 arg == p or arg.startswith(p + "=") or (len(p) == 2 and arg.startswith(p))
                 for p in _BLOCKED_FLAG_PREFIXES
             ):
                 raise ValueError(f"Disallowed git flag for security reasons: {arg}")
-            if subcommand in (None, "commit", "tag", "merge") and arg in ("-m", "--message"):
+            if (
+                (subcommand in (None, "commit", "tag", "merge") and arg in ("-m", "--message"))
+                or (subcommand == "grep" and arg == "-e")
+            ):
                 skip_flag_check = True
         low = arg.lower()
         if not after_double_dash and not is_message_value and "file://" in low:

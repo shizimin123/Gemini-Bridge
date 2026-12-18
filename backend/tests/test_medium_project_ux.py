@@ -403,7 +403,7 @@ class MediumProjectUXTests(unittest.TestCase):
                         "name": "batch_search",
                         "arguments": {
                             "queries": [
-                                {"query": "TargetCall", "mode": "text", "under": "App.java", "group_by_file": False, "context_lines": 1},
+                                {"pattern": "TargetCall", "mode": "text", "under": "App.java", "group_by_file": False, "context_lines": 20},
                             ],
                         },
                     },
@@ -415,6 +415,30 @@ class MediumProjectUXTests(unittest.TestCase):
                 hit = data["results"][0]["matches"][0]
                 self.assertEqual(hit["before"], ["line1"])
                 self.assertEqual(hit["after"], ["line3"])
+
+                # search_files supports context_lines=20 and rejects >20
+                ctx20 = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_files",
+                        "arguments": {"query": "TargetCall", "mode": "text", "under": "App.java", "context_lines": 20},
+                    },
+                })
+                self.assertEqual(ctx20.status_code, 200)
+                self.assertFalse(ctx20.json()["result"]["isError"])
+
+                ctx21 = await client.post("/mcp", json={
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_files",
+                        "arguments": {"query": "TargetCall", "mode": "text", "under": "App.java", "context_lines": 21},
+                    },
+                })
+                self.assertTrue(ctx21.json()["result"]["isError"])
 
         asyncio.run(exercise_mcp())
 
@@ -500,10 +524,29 @@ class MediumProjectUXTests(unittest.TestCase):
                 branch_data = branch_res.get("structuredContent") or json.loads(branch_res["content"][0]["text"])
                 self.assertEqual(branch_data["exit_code"], 0)
 
+                for ok_action, ok_args in (
+                    ("log", ["--format=%H%n%s", "-n", "1"]),
+                    ("log", ["--oneline", "HEAD~1..HEAD"]),
+                    ("diff", ["--stat", "HEAD~1...HEAD"]),
+                    ("rev-parse", ["--short=10", "HEAD"]),
+                    ("grep", ["-n", "two"]),
+                    ("grep", ["-c", "one"]),
+                    ("grep", ["-n", "-e", "two"]),
+                ):
+                    ok_res = await call_git_read(ok_action, ok_args)
+                    self.assertFalse(ok_res["isError"], (ok_action, ok_args, ok_res))
+                    ok_data = ok_res.get("structuredContent") or json.loads(ok_res["content"][0]["text"])
+                    self.assertEqual(ok_data["exit_code"], 0, (ok_action, ok_args, ok_data))
+
                 for bad_action, bad_args in (
                     ("branches", ["-D", "main"]),
                     ("log", ["--exec=calc"]),
                     ("log", ["--grep", "--exec=calc"]),
+                    ("diff", [".."]),
+                    ("diff", ["a..b..c"]),
+                    ("rev-parse", ["--short=3", "HEAD"]),
+                    ("grep", ["-f", "a.txt", "one"]),
+                    ("grep", ["--no-index", "one", "a.txt"]),
                 ):
                     denied = await call_git_read(bad_action, bad_args)
                     self.assertTrue(denied["isError"], (bad_action, bad_args, denied))

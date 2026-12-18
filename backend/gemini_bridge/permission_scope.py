@@ -207,6 +207,18 @@ _REDUNDANT_GIT_LIST_FLAGS = {
 }
 _GIT_LOG_VALUE_FLAGS = ("--grep", "--author", "--committer", "--since", "--after", "--until", "--before")
 _GIT_LOG_INT_FLAGS = ("-n", "--max-count", "--skip")
+_GIT_GREP_FLAGS = frozenset({
+    "-n", "--line-number",
+    "-l", "--files-with-matches", "--name-only",
+    "-c", "--count",
+    "-i", "--ignore-case",
+    "-F", "--fixed-strings",
+    "-E", "--extended-regexp",
+    "-w", "--word-regexp",
+    "-I", "-h", "-H",
+    "--no-color", "--heading", "--break",
+    "-o", "--only-matching",
+})
 
 
 def _valid_git_filter_value(val: str) -> bool:
@@ -230,6 +242,15 @@ def scoped_git(a, checkout, projects, *, directory=None):
             bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*(?:[~^][0-9]*)?", value))
             and ".." not in value
         )
+
+    def ref_range(value):
+        if "..." in value:
+            parts = value.split("...")
+        elif ".." in value:
+            parts = value.split("..")
+        else:
+            return False
+        return len(parts) == 2 and any(parts) and all(not p or ref(p) for p in parts)
 
     if "action" in a:
         action = a["action"]
@@ -297,6 +318,8 @@ def scoped_git(a, checkout, projects, *, directory=None):
             "--word-diff",
             "--no-color",
         }
+        seen_grep_pattern = False
+        grep_e_count = 0
         i = 0
         while i < len(flags):
             x = flags[i]
@@ -338,7 +361,62 @@ def scoped_git(a, checkout, projects, *, directory=None):
                     i += 2
                     continue
 
-            if x in allowed or re.fullmatch(r"-[1-9][0-9]{0,3}", x) or ref(x):
+            if action in ("log", "show"):
+                if x.startswith("--format=") or x.startswith("--pretty="):
+                    val = x.split("=", 1)[1]
+                    if not _valid_git_filter_value(val):
+                        raise PermissionError(
+                            t("approval.scope.git_inspection_args_detail", directory=directory, arg=x)
+                        )
+                    i += 1
+                    continue
+                if x in ("--format", "--pretty"):
+                    if (
+                        i + 1 >= len(flags)
+                        or flags[i + 1].startswith("-")
+                        or not _valid_git_filter_value(flags[i + 1])
+                    ):
+                        bad_arg = x if i + 1 >= len(flags) else f"{x} {flags[i + 1]}"
+                        raise PermissionError(
+                            t("approval.scope.git_inspection_args_detail", directory=directory, arg=bad_arg)
+                        )
+                    i += 2
+                    continue
+
+            if action == "grep":
+                if x in _GIT_GREP_FLAGS:
+                    i += 1
+                    continue
+                if x == "-e":
+                    if (
+                        grep_e_count >= 8
+                        or i + 1 >= len(flags)
+                        or not _valid_git_filter_value(flags[i + 1])
+                    ):
+                        bad_arg = x if i + 1 >= len(flags) else f"{x} {flags[i + 1]}"
+                        raise PermissionError(
+                            t("approval.scope.git_inspection_args_detail", directory=directory, arg=bad_arg)
+                        )
+                    grep_e_count += 1
+                    i += 2
+                    continue
+                if not x.startswith("-"):
+                    if not seen_grep_pattern and grep_e_count == 0 and _valid_git_filter_value(x):
+                        seen_grep_pattern = True
+                        i += 1
+                        continue
+                    if ref(x):
+                        i += 1
+                        continue
+                raise PermissionError(t("approval.scope.git_inspection_args_detail", directory=directory, arg=x))
+
+            if (
+                x in allowed
+                or re.fullmatch(r"-[1-9][0-9]{0,3}", x)
+                or ref(x)
+                or (action in ("log", "diff", "show") and ref_range(x))
+                or (action in ("rev-parse", "log", "show", "diff") and re.fullmatch(r"--short=(?:[4-9]|[1-3][0-9]|40)", x))
+            ):
                 i += 1
                 continue
             raise PermissionError(t("approval.scope.git_inspection_args_detail", directory=directory, arg=x))

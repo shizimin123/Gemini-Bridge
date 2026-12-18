@@ -585,7 +585,13 @@ class Permissions:
                 if data.get("exit_code") not in (None, 0) or data.get("timed_out")
                 else "succeeded"
             )
-        log = data.get("log_tail") or data.get("stderr") or data.get("stdout")
+        log = (
+            data.get("log_tail")
+            or data.get("stderr")
+            or data.get("stderr_tail")
+            or data.get("stdout")
+            or data.get("stdout_tail")
+        )
         if not log:
             log = data.get("result") if isinstance(data.get("result"), str) else None
         return status, log[-1600:] if isinstance(log, str) else None
