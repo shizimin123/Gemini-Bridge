@@ -126,41 +126,118 @@ class WindowsPolicies(unittest.TestCase):
             seen = set()
             for _ in range(100):
                 jid = jobs._new_job_id()
-                self.assertEqual(len(jid), 3)
+                self.assertEqual(len(jid), 4)
                 self.assertTrue(set(jid) <= set(_JOB_ID_ALPHABET))
                 self.assertFalse(set(jid) & set("01ilo"))
                 seen.add(jid)
             self.assertGreater(len(seen), 90)
 
             dummy_proc = SimpleNamespace(returncode=0)
-            jobs.jobs["ab2"] = Job("ab2", "cid-a", "proj", Path("."), dummy_proc)
-            with patch("gemini_bridge.command_runtime.secrets.choice", side_effect=["a", "b", "2", "k", "7", "m"]):
-                self.assertEqual(jobs._new_job_id(), "k7m")
+            jobs.jobs["ab2c"] = Job("ab2c", "cid-a", "proj", Path("."), dummy_proc)
+            with patch(
+                "gemini_bridge.command_runtime.secrets.choice",
+                side_effect=["a", "b", "2", "c", "k", "7", "m", "9"],
+            ):
+                self.assertEqual(jobs._new_job_id(), "k7m9")
 
-            self.assertIs(jobs.lookup("  ab2  ", "cid-a"), jobs.jobs["ab2"])
+            self.assertIs(jobs.lookup("  ab2c  ", "cid-a"), jobs.jobs["ab2c"])
 
             for i in range(6):
-                jid = f"fa{i + 2}"
+                jid = f"fa2{i + 2}"
                 j = Job(jid, "cid-a", "proj", Path("."), dummy_proc)
                 j.done.set()
                 jobs.jobs[jid] = j
-            jobs.jobs["rb9"] = Job("rb9", "cid-b", "proj", Path("."), dummy_proc)
+            jobs.jobs["rb9k"] = Job("rb9k", "cid-b", "proj", Path("."), dummy_proc)
 
             with self.assertRaises(PermissionError) as ctx_miss:
-                jobs.lookup("zzz", "cid-a")
+                jobs.lookup("zzzz", "cid-a")
             msg = str(ctx_miss.exception)
-            self.assertIn("Running job_id(s): ab2", msg)
-            self.assertIn("recent finished: fa7, fa6, fa5, fa4, fa3", msg)
-            self.assertNotIn("fa2", msg)
-            self.assertNotIn("rb9", msg)
+            self.assertIn("Running job_id(s): ab2c", msg)
+            self.assertIn("recent finished: fa27, fa26, fa25, fa24, fa23", msg)
+            self.assertNotIn("fa22", msg)
+            self.assertNotIn("rb9k", msg)
 
             with self.assertRaises(PermissionError) as ctx_cross:
-                jobs.lookup("rb9", "cid-a")
-            self.assertNotIn("rb9", str(ctx_cross.exception))
+                jobs.lookup("rb9k", "cid-a")
+            self.assertNotIn("rb9k", str(ctx_cross.exception))
 
             with self.assertRaises(PermissionError) as ctx_empty:
-                jobs.lookup("zzz", "cid-none")
+                jobs.lookup("zzzz", "cid-none")
             self.assertEqual(str(ctx_empty.exception), "Unknown command job for this connection.")
+
+        asyncio.run(exercise())
+
+    def test_http_wait_caps_prevent_proxy_timeout(self):
+        from types import SimpleNamespace
+        from gemini_bridge import command_runtime
+        from gemini_bridge.permission_engine import ProtectedMCP
+
+        self.assertEqual(command_runtime.MAX_FOREGROUND_WAIT_SECONDS, 45.0)
+        self.assertEqual(command_runtime.MAX_STATUS_WAIT_SECONDS, 45.0)
+
+        class DummyStream:
+            def __init__(self, evt):
+                self._evt = evt
+
+            async def read(self, _n=8192):
+                await self._evt.wait()
+                return b""
+
+        class SlowProc:
+            def __init__(self, evt):
+                self.pid = 4321
+                self.returncode = None
+                self.stdout = DummyStream(evt)
+                self.stderr = DummyStream(evt)
+
+        async def exercise():
+            evt = asyncio.Event()
+            proc = SlowProc(evt)
+            jobs = command_runtime.CommandJobs()
+            mcp = ProtectedMCP("cap-test")
+            mcp.permissions = None
+            ctx = SimpleNamespace(
+                mcp=mcp,
+                current_call=lambda: ("cid-cap", SimpleNamespace(targets=[str(Path("."))], project="proj"), None),
+                register_tools=lambda *_a: None,
+                shutdown=[],
+            )
+
+            async def fake_create_sub(*_a, **_kw):
+                return proc
+
+            async def fake_signal_tree(_pid, _sig):
+                proc.returncode = -15
+                evt.set()
+
+            with (
+                patch.object(command_runtime, "CommandJobs", return_value=jobs),
+                patch.object(command_runtime, "MAX_FOREGROUND_WAIT_SECONDS", 0.15),
+                patch.object(command_runtime, "MAX_STATUS_WAIT_SECONDS", 0.15),
+            ):
+                command_runtime.register_commands(ctx)
+                run_fn = mcp._tool_manager.get_tool("run_command").fn
+                status_fn = mcp._tool_manager.get_tool("command_status").fn
+                with (
+                    patch.object(command_runtime.os, "name", "posix"),
+                    patch.object(command_runtime.signal, "SIGKILL", 9, create=True),
+                    patch.object(command_runtime.asyncio, "create_subprocess_exec", side_effect=fake_create_sub),
+                    patch.object(command_runtime, "signal_tree", side_effect=fake_signal_tree),
+                ):
+                    t0 = time.monotonic()
+                    res = await run_fn("sleep 30", ".", 180, False)
+                    self.assertEqual(res.state, "running")
+                    self.assertLess(time.monotonic() - t0, 1.5)
+                    live = jobs.lookup(res.job_id, "cid-cap")
+                    self.assertFalse(live.done.is_set())
+
+                    t1 = time.monotonic()
+                    st = await status_fn(res.job_id, wait_seconds=60)
+                    self.assertEqual(st.state, "running")
+                    self.assertLess(time.monotonic() - t1, 1.5)
+                    self.assertFalse(live.done.is_set())
+
+                    await jobs.stop(live)
 
         asyncio.run(exercise())
 

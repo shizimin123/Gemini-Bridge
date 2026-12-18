@@ -30,6 +30,8 @@ MAX_HISTORY = 32
 LOG_LIMIT = 256_000
 WINDOWS_TERMINATE_TIMEOUT = 3.0
 WINDOWS_DRAIN_TIMEOUT = 1.5
+MAX_FOREGROUND_WAIT_SECONDS = 45.0
+MAX_STATUS_WAIT_SECONDS = 45.0
 _JOB_ID_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
 
 _ERROR_LINE_RE = re.compile(
@@ -254,9 +256,9 @@ class CommandJobs:
         self._watch_tasks = set()
 
     def _new_job_id(self) -> str:
-        # 3 位去歧义短 ID 避免长上下文抄错（权限靠 cid 隔离，内存仅保留小窗口）。
+        # 4 位去歧义短 ID 避免长上下文抄错（权限靠 cid 隔离，内存仅保留小窗口）。
         for _ in range(32):
-            candidate = "".join(secrets.choice(_JOB_ID_ALPHABET) for _ in range(3))
+            candidate = "".join(secrets.choice(_JOB_ID_ALPHABET) for _ in range(4))
             if candidate not in self.jobs:
                 return candidate
         return uuid.uuid4().hex[:6]
@@ -337,9 +339,9 @@ class CommandJobs:
                             raise
             finally:
                 self.starting -= 1
-            # background=True 也短等 1.5s（Windows PowerShell 启动约 0.7s），使秒崩错误立刻以 failed 返回。
+            # 单次 HTTP 同步等待上限 45 秒，避免长命令触发云端/代理读超时假断连；超时未完保留后台运行。
             early_wait = 1.5 if os.name == "nt" else 0.8
-            wait_for = timeout if not background else min(timeout, early_wait)
+            wait_for = min(timeout, MAX_FOREGROUND_WAIT_SECONDS) if not background else min(timeout, early_wait)
             with anyio.move_on_after(wait_for):
                 await job.done.wait()
             await anyio.lowlevel.checkpoint_if_cancelled()
@@ -462,11 +464,11 @@ def register_commands(ctx):
     async def run_command(command: Annotated[str, Field(min_length=1, max_length=16000)],
                           cwd: str = ".",
                           timeout_seconds: Annotated[float, Field(
-                              gt=0, le=1800, description="Foreground wait in seconds. For long tests, request up to 1800 (30 minutes)."
-                          )] = 60,
+                              gt=0, le=1800, description="Initial synchronous wait in seconds (single HTTP call is capped at 45s; longer commands automatically stay running in background and return state='running' with job_id for command_status)."
+                          )] = 45,
                           background: bool = False, project: str | None = None,
                           worktree: str | None = None) -> CommandResult:
-        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Supply background=true for a local dev server, then wait with command_status(job_id=..., wait_seconds=30) instead of calling Start-Sleep/sleep. If output is truncated on failure, error_highlights extracts root-cause error lines; use command_status with mode or filter_pattern for earlier logs."""
+        """Run an owner-approved local shell command in a local project directory (在本机项目目录运行终端命令、测试或构建脚本，需本机确认). The working directory is project-scoped; commands use the local OS account. Use regular file and Git tools for those operations. Each run_command call waits at most 45s synchronously before returning state='running' with a short job_id (without killing the process), and supply background=true for dev servers or long builds; then follow up with command_status(job_id=..., wait_seconds=45) instead of Start-Sleep/sleep. If output is truncated on failure, error_highlights extracts root-cause error lines; use command_status with mode or filter_pattern for earlier logs."""
         cid, scope, _ = ctx.current_call()
         return await jobs.run(command, Path(scope.targets[0]), cid, scope.project, timeout_seconds, background,
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
@@ -479,13 +481,14 @@ def register_commands(ctx):
         mode: Literal["tail", "head", "errors"] = "tail",
         filter_pattern: Annotated[str | None, Field(max_length=256)] = None,
         filter_regex: bool = False,
-        wait_seconds: Annotated[float, Field(ge=0, le=60)] = 0,
+        wait_seconds: Annotated[float, Field(ge=0, le=60, description="Wait in seconds (0–45 recommended; values >45 are capped at 45s per HTTP call).")] = 0,
     ) -> CommandResult:
-        """Read stdout/stderr, status and exit code of your command. Pass wait_seconds (0–60) to wait until completion or timeout (returns immediately when finished; prefer this over Start-Sleep/sleep polling). Use mode='head' for earliest output, 'errors' to extract error blocks, or filter_pattern (literal or filter_regex=true) to search the retained 256 KiB buffer."""
+        """Read stdout/stderr, status and exit code of your command. Pass wait_seconds (0–45 recommended; single call capped at 45s) to wait until completion or timeout (returns immediately when finished; prefer this over Start-Sleep/sleep polling). Use mode='head' for earliest output, 'errors' to extract error blocks, or filter_pattern (literal or filter_regex=true) to search the retained 256 KiB buffer."""
         cid, _, _ = ctx.current_call()
         job = jobs.lookup(job_id, cid)
-        if wait_seconds > 0 and not job.done.is_set():
-            with anyio.move_on_after(wait_seconds):
+        effective_wait = min(wait_seconds, MAX_STATUS_WAIT_SECONDS)
+        if effective_wait > 0 and not job.done.is_set():
+            with anyio.move_on_after(effective_wait):
                 await job.done.wait()
         return job.result(
             tail_bytes,
