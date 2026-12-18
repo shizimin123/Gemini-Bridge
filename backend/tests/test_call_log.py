@@ -511,6 +511,85 @@ class CallLogTests(unittest.TestCase):
         self.assertIn("PermissionError: [WinError 786] Blocked by policy", tb_summary)
         self.assertNotIn("<frozen runpy>", tb_summary)
 
+    def test_ticket_rejection_is_logged_and_echoed_session_id_is_never_leaked(self):
+        import base64
+
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory(dir=repo_root) as proj_parent:
+            root = Path(folder)
+            state, project = root / "state", Path(proj_parent) / "demo"
+            state.mkdir()
+            project.mkdir()
+            (project / "hello.txt").write_text("hi\n", encoding="utf-8")
+            (project / "dot.gif").write_bytes(base64.b64decode(
+                "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+            ))
+            save_ui_lang_pref(state, "zh-CN")
+            (state / "projects.json").write_text(json.dumps({"default": "demo", "projects": {
+                "demo": {"root": str(project), "tasks": {}, "instructions": []}}}))
+            origin = "https://call-log-ticket.example"
+            owner = OwnerAuth(state / "owner.sqlite3", origin, "fixture")
+            with owner.tx() as db:
+                tok = owner.issue(db, "test-client")
+            cid = owner.connection_id(digest(tok.refresh_token))
+
+            log_path = root / "bridge.log"
+            stdout_buf = StringIO()
+            with patch("sys.stdout", stdout_buf):
+                configure_call_logging(verbose=True, log_file=log_path, max_bytes=1024 * 1024, backup_count=2)
+                try:
+                    app = build_app(state, 48789, origin, nonce="nonce-ticket-log", plugins=[])
+                    with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+                        dispatch({
+                            "v": 1, "op": "policy.save", "projectId": "demo", "revision": 0,
+                            "policy": {"connectionId": cid, "read": "allow", "write": "ask", "delete": "deny",
+                                       "command": "ask", "push": "deny", "power": "deny", "tasks": {}, "plugins": {}},
+                        }, state)
+                        token = dispatch({"v": 1, "op": "session.ticket", "cid": cid, "path": "/app/logged-chat"}, state)["data"]["sessionToken"]
+
+                    async def exercise():
+                        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=app),
+                            base_url=origin,
+                            headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+                        ) as client:
+                            bad_call = await client.post("/mcp", json={
+                                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": "read_file", "arguments": {"path": "hello.txt"}},
+                            })
+                            self.assertTrue(bad_call.json()["result"]["isError"])
+
+                            good_read = await client.post("/mcp", json={
+                                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                "params": {"name": "read_file", "arguments": {"path": "hello.txt", "session_id": token}},
+                            })
+                            self.assertFalse(good_read.json()["result"]["isError"], good_read.json())
+
+                            good_img = await client.post("/mcp", json={
+                                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                "params": {"name": "read_image", "arguments": {"path": "dot.gif", "session_id": token}},
+                            })
+                            self.assertFalse(good_img.json()["result"]["isError"], good_img.json())
+
+                    asyncio.run(exercise())
+                finally:
+                    configure_call_logging(verbose=False, log_file=None)
+
+            console_text = stdout_buf.getvalue()
+            file_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("status=error", file_text)
+            self.assertIn("缺少 session_id", file_text)
+            self.assertIn("✗ 读取文件", console_text)
+            self.assertNotIn(token, file_text)
+            self.assertNotIn(token, console_text)
+            succeeded_lines = [line for line in file_text.splitlines() if "status=succeeded" in line]
+            self.assertEqual(len(succeeded_lines), 2)
+            for line in succeeded_lines:
+                self.assertNotIn("_session_id", line)
+            for line in console_text.splitlines():
+                if "✓ " in line:
+                    self.assertNotIn("_session_id", line)
+
 
 if __name__ == "__main__":
     unittest.main()

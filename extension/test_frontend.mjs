@@ -4881,4 +4881,261 @@ function makeDoc(...cards) {
   }
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt)");
+// ---------- 测试 23：pendingHomeTicket sessionStorage 持久化、超 30s 退避重试与 DOM 倒序 promoteOnly 自愈 ----------
+{
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  const prevSs = globalThis.sessionStorage;
+  const ssMap = new Map();
+  globalThis.sessionStorage = {
+    getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+    setItem: (k, v) => ssMap.set(k, String(v)),
+    removeItem: (k) => ssMap.delete(k),
+  };
+
+  // 23A. pendingHomeTicket 写入 sessionStorage，页面重建且超过 30 秒后依然升级绑定，失败后自动退避重试并补落库 pendingSessionProject
+  {
+    const doc = makeDoc();
+    globalThis.document = doc;
+    globalThis.location = { pathname: "/app" };
+    const pill = new MockElement("div", { class: "text-input-field" });
+    const editor = new MockElement("textarea", {});
+    editor.setRangeText = function (value, start, end) {
+      this.value = this.value.slice(0, start) + value + this.value.slice(end);
+    };
+    pill.append(editor);
+    doc.body.append(pill);
+
+    const token = "GB-1122-3344-5566";
+    const calls = [];
+    const projCalls = [];
+    let attemptCount = 0;
+    let bound = false;
+    const baseDash = () => ({
+      service: { state: "ready", version: "0.2.3", port: 47645, origin: "https://example.trycloudflare.com" },
+      projects: [
+        { id: "alpha", path: "/w/alpha", tasks: [], isDefault: true },
+        { id: "beta", path: "/w/beta", tasks: [], isDefault: false },
+      ],
+      registry: "ready",
+      enforcement: "active",
+      mode: "local",
+      capabilities: { sessionTickets: true, sessionTicketPromote: true, sessionProjects: true, sessionModes: true },
+      connections: [{ id: "conn-1", label: "Gemini · 11223344" }],
+      chatSessions: bound ? [{ cid: "conn-1", path: "/app/slow-upgrade", mode: "inherit", project: "beta", revision: 2 }] : [],
+      policies: [],
+      approvals: [],
+      ownerNotes: [],
+      pendingCount: 0,
+      activeCalls: [],
+      lastToolCall: null,
+    });
+
+    // 直接预先写入超过 30s（45s 前创建）的 pendingHomeTicket，模拟切后台或整页重载后恢复
+    globalThis.sessionStorage.setItem("gemini_bridge_pending_home_ticket_v1", JSON.stringify({
+      cid: "conn-1",
+      token,
+      marker: `会话编号：${token}`,
+      createdAt: Date.now() - 45000,
+    }));
+    globalThis.location.pathname = "/app/slow-upgrade";
+    doc.body.append(new MockElement("user-query", {}, `会话编号：${token}\n请帮我检查代码`));
+
+    let ov = null;
+    try {
+      ov = mountGeminiBridgeOverlay({
+        shadowMode: "open",
+        transport: {
+          mode: "extension",
+          getDashboard: async () => baseDash(),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+          chatTicket: async (...args) => {
+            calls.push(args);
+            attemptCount += 1;
+            if (attemptCount === 1) throw new Error("transient network error");
+            bound = true;
+            return { sessionToken: token, mode: "inherit", project: null, revision: 1 };
+          },
+          setSessionProject: async (cid, path, project) => {
+            projCalls.push({ cid, path, project });
+            return { cid, path, project, mode: "inherit", revision: 2 };
+          },
+        },
+      });
+      // 等待首次刷新（fail）以及首次指数退避重试（1000ms）完成
+      await new Promise((r) => setTimeout(r, 1250));
+      assert.ok(attemptCount >= 2, `期望失败后由定时器自动重试，实际尝试 ${attemptCount} 次`);
+      assert.ok(
+        calls.some(([cid, path, proof]) => cid === "conn-1" && path === "/app/slow-upgrade" && proof === token),
+        "超过 30 秒后仍应成功将 draft 凭证升级绑定到 /app/slow-upgrade"
+      );
+      assert.equal(globalThis.sessionStorage.getItem("gemini_bridge_pending_home_ticket_v1"), null, "绑定成功后应清除持久化 pendingHomeTicket");
+      assert.equal(projCalls.length, 0);
+    } finally {
+      ov?.destroy();
+    }
+
+    // 23A-2. 在 draft 升级完成前用户已在 /app/<chat_id> 切换工作区 -> 升级成功后自动将 pendingSessionProject 落库
+    globalThis.sessionStorage.setItem("gemini_bridge_pending_home_ticket_v1", JSON.stringify({
+      cid: "conn-1",
+      token,
+      marker: `会话编号：${token}`,
+      createdAt: Date.now() - 40000,
+    }));
+    const docProj = makeDoc();
+    globalThis.document = docProj;
+    globalThis.location = { pathname: "/app/pending-proj-chat" };
+    docProj.body.append(new MockElement("div", { class: "text-input-field" }));
+    let projBound = false;
+    const savedProjCalls = [];
+    let ovProj = null;
+    try {
+      ovProj = mountGeminiBridgeOverlay({
+        shadowMode: "open",
+        transport: {
+          mode: "extension",
+          getDashboard: async () => ({
+            ...baseDash(),
+            chatSessions: projBound
+              ? [{ cid: "conn-1", path: "/app/pending-proj-chat", mode: "inherit", project: "beta", revision: 2 }]
+              : [],
+          }),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+          chatTicket: async () => ({ sessionToken: token, mode: "inherit", project: null, revision: 1 }),
+          setSessionProject: async (cid, path, project) => {
+            savedProjCalls.push({ cid, path, project });
+            projBound = true;
+            return { cid, path, project, mode: "inherit", revision: 2 };
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const bottomShadow = docProj.querySelector('[data-gemini-bridge-host="bottom"]')._shadow;
+      const topShadow = docProj.querySelector('[data-gemini-bridge-host="top"]')._shadow;
+      bottomShadow.querySelector('[data-action="open-settings"]').click();
+      topShadow.querySelector(".gb-proj-trigger").click();
+      topShadow.querySelectorAll(".gb-proj-item").find((el) => el.textContent.includes("beta")).click();
+      docProj.body.append(new MockElement("user-query", {}, `会话编号：${token}\n开始工作`));
+      await ovProj.refresh(false);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.deepEqual(savedProjCalls, [{ cid: "conn-1", path: "/app/pending-proj-chat", project: "beta" }]);
+    } finally {
+      ovProj?.destroy();
+    }
+  }
+
+  // 23B. 无 pendingHomeTicket 时：倒序扫描 user-query 自愈升级，优先尝试最新凭证且去重不再重复刷无效旧凭证
+  {
+    globalThis.sessionStorage.removeItem("gemini_bridge_pending_home_ticket_v1");
+    const doc = makeDoc();
+    globalThis.document = doc;
+    globalThis.location = { pathname: "/app/heal-chat" };
+    const pill = new MockElement("div", { class: "text-input-field" });
+    doc.body.append(pill);
+    const oldToken = "GB-AAAA-0000-0001";
+    const newToken = "GB-BBBB-0000-0002";
+    doc.body.append(new MockElement("user-query", {}, `会话编号：${oldToken}\n旧消息`));
+    doc.body.append(new MockElement("user-query", {}, `会话编号：${newToken}\n新补发凭证`));
+
+    const promoteCalls = [];
+    let healed = false;
+    let ov = null;
+    try {
+      ov = mountGeminiBridgeOverlay({
+        shadowMode: "open",
+        transport: {
+          mode: "extension",
+          getDashboard: async () => ({
+            service: { state: "ready", version: "0.2.3", port: 47645, origin: "https://example.trycloudflare.com" },
+            projects: [{ id: "alpha", path: "/w/alpha", tasks: [], isDefault: true }],
+            registry: "ready",
+            enforcement: "active",
+            mode: "local",
+            capabilities: { sessionTickets: true, sessionTicketPromote: true, sessionProjects: true, sessionModes: true },
+            connections: [{ id: "conn-1", label: "Gemini · 11223344" }],
+            chatSessions: healed ? [{ cid: "conn-1", path: "/app/heal-chat", mode: "inherit", project: null, revision: 1 }] : [],
+            policies: [],
+            approvals: [],
+            ownerNotes: [],
+            pendingCount: 0,
+            activeCalls: [],
+            lastToolCall: null,
+          }),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+          chatTicket: async (cid, path, proof, lookupOnly, promoteOnly) => {
+            promoteCalls.push({ cid, path, proof, lookupOnly, promoteOnly });
+            if (proof === newToken && promoteOnly) {
+              healed = true;
+              return { sessionToken: newToken, mode: "inherit", project: null, revision: 1, promoted: true };
+            }
+            return { sessionToken: null, promoted: false };
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(promoteCalls.length, 1, "倒序扫描应优先命中最新 token 并立即自愈停止");
+      assert.deepEqual(promoteCalls[0], {
+        cid: "conn-1",
+        path: "/app/heal-chat",
+        proof: newToken,
+        lookupOnly: false,
+        promoteOnly: true,
+      });
+      assert.ok(healed, "应已完成自愈升级");
+
+      // 再次测试全无效 token 的防风暴去重
+      healed = false;
+      promoteCalls.length = 0;
+      const doc2 = makeDoc();
+      globalThis.document = doc2;
+      globalThis.location = { pathname: "/app/dedup-chat" };
+      doc2.body.append(new MockElement("div", { class: "text-input-field" }));
+      doc2.body.append(new MockElement("user-query", {}, "会话编号：GB-DEAD-BEEF-0000"));
+      ov.destroy();
+      ov = mountGeminiBridgeOverlay({
+        shadowMode: "open",
+        transport: {
+          mode: "extension",
+          getDashboard: async () => ({
+            service: { state: "ready", version: "0.2.3", port: 47645, origin: "https://example.trycloudflare.com" },
+            projects: [{ id: "alpha", path: "/w/alpha", tasks: [], isDefault: true }],
+            registry: "ready",
+            enforcement: "active",
+            mode: "local",
+            capabilities: { sessionTickets: true, sessionTicketPromote: true, sessionProjects: true, sessionModes: true },
+            connections: [{ id: "conn-1", label: "Gemini · 11223344" }],
+            chatSessions: [],
+            policies: [],
+            approvals: [],
+            ownerNotes: [],
+            pendingCount: 0,
+            activeCalls: [],
+            lastToolCall: null,
+          }),
+          listApprovals: async () => ({ items: [] }),
+          listActivity: async () => ({ items: [], nextCursor: null }),
+          chatTicket: async (cid, path, proof, lookupOnly, promoteOnly) => {
+            promoteCalls.push({ cid, path, proof, lookupOnly, promoteOnly });
+            return { sessionToken: null, promoted: false };
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      await ov.refresh(false);
+      await ov.refresh(false);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(promoteCalls.length, 1, "已尝试失败的无效 token 在同会话刷新中不得重复请求");
+    } finally {
+      ov?.destroy();
+    }
+  }
+
+  globalThis.document = prevDoc;
+  globalThis.location = prevLoc;
+  globalThis.sessionStorage = prevSs;
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + session_ticket_persist_retry_and_auto_promote)");

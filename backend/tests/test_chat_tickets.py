@@ -855,3 +855,166 @@ class ChatTicketTests(unittest.TestCase):
                     permissions.verify_ticket(info_ro)
 
             asyncio.run(exercise())
+
+    def test_session_id_required_echo_normalization_errors_and_promote_only(self):
+        import base64
+        import jsonschema
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state, project = root / "state", root / "demo"
+            state.mkdir()
+            project.mkdir()
+            (project / "readme.txt").write_text("echo-ok\n", encoding="utf-8")
+            (project / "dot.gif").write_bytes(base64.b64decode(
+                "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+            ))
+            save_ui_lang_pref(state, "zh-CN")
+            (state / "projects.json").write_text(json.dumps({"default": "demo", "projects": {
+                "demo": {"root": str(project), "tasks": {}, "instructions": []}}}))
+            origin = "https://session-echo.example"
+            owner = OwnerAuth(state / "owner.sqlite3", origin, "fixture")
+            with owner.tx() as db:
+                tok = owner.issue(db, "test-client")
+            cid = owner.connection_id(digest(tok.refresh_token))
+            app = build_app(state, 48768, origin, nonce="fixture", plugins=[])
+
+            def native_raw(op, **fields):
+                with patch("gemini_bridge.native_host.health", return_value=(origin, {})):
+                    return dispatch({"v": 1, "op": op, **fields}, state)
+
+            def native(op, **fields):
+                reply = native_raw(op, **fields)
+                self.assertTrue(reply["ok"], reply)
+                return reply["data"]
+
+            async def exercise():
+                async with app.router.lifespan_context(app), httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url=origin,
+                    headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
+                ) as client:
+                    async def request(method, **params):
+                        reply = await client.post("/mcp", json={
+                            "jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                        return reply.json()["result"]
+
+                    # 1. tools/list puts session_id into inputSchema.required & _session_id into outputSchema
+                    tools = {t["name"]: t for t in (await request("tools/list"))["tools"]}
+                    self.assertTrue(all("session_id" in tool["inputSchema"].get("required", []) for tool in tools.values()))
+
+                    native("policy.save", projectId="demo", revision=0, policy=dict(
+                        connectionId=cid, read="allow", write="ask", delete="deny", command="ask",
+                        push="deny", power="deny", tasks={}, plugins={}))
+
+                    # 2. Unenrolled connection allows omitted or empty session_id
+                    un_omitted = await request("tools/call", name="read_file", arguments={"path": "readme.txt"})
+                    un_empty = await request("tools/call", name="read_file", arguments={"path": "readme.txt", "session_id": ""})
+                    self.assertFalse(un_omitted["isError"], un_omitted)
+                    self.assertFalse(un_empty["isError"], un_empty)
+                    self.assertNotIn("_session_id", un_empty.get("structuredContent") or {})
+
+                    # 3. promoteOnly safety boundaries before any ticket is issued for /app/target
+                    dash = native("dashboard.get")
+                    self.assertTrue(dash["capabilities"].get("sessionTicketPromote"))
+                    bad_combo = native_raw("session.ticket", cid=cid, path="/app/target", lookupOnly=True, promoteOnly=True)
+                    self.assertFalse(bad_combo["ok"])
+                    self.assertEqual(bad_combo["error"]["code"], "invalid_request")
+                    p_unknown = native("session.ticket", cid=cid, path="/app/target", draftToken="GB-DEAD-BEEF-9999", promoteOnly=True)
+                    self.assertEqual(p_unknown, {"sessionToken": None, "promoted": False})
+                    # Must not enroll connection into ticket enforcement
+                    still_open = await request("tools/call", name="read_file", arguments={"path": "readme.txt", "session_id": ""})
+                    self.assertFalse(still_open["isError"], still_open)
+
+                    # 4. Promote draft:* safely via promoteOnly, while never hijacking another permanent chat
+                    draft_path = "draft:" + str(uuid.uuid4())
+                    token = native("session.ticket", cid=cid, path=draft_path)["sessionToken"]
+                    other_token = native("session.ticket", cid=cid, path="/app/other")["sessionToken"]
+                    self.assertEqual(
+                        native("session.ticket", cid=cid, path="/app/target", draftToken=other_token, promoteOnly=True),
+                        {"sessionToken": None, "promoted": False},
+                    )
+                    promoted = native("session.ticket", cid=cid, path="/app/target", draftToken=token, promoteOnly=True)
+                    self.assertEqual(promoted["sessionToken"], token)
+                    self.assertTrue(promoted["promoted"])
+                    # Repeat promoteOnly on same path returns existing session with promoted=False
+                    promoted_again = native("session.ticket", cid=cid, path="/app/target", draftToken=token, promoteOnly=True)
+                    self.assertEqual(promoted_again["sessionToken"], token)
+                    self.assertFalse(promoted_again["promoted"])
+
+                    # 5. Missing vs invalid errors are distinct, keep "填入凭证", and do not echo invalid raw value
+                    missing_res = await request("tools/call", name="read_file", arguments={"path": "readme.txt", "session_id": "   "})
+                    self.assertTrue(missing_res["isError"])
+                    self.assertIn("缺少 session_id", missing_res["content"][0]["text"])
+                    self.assertIn("_session_id", missing_res["content"][0]["text"])
+                    self.assertIn("填入凭证", missing_res["content"][0]["text"])
+
+                    bad_raw = "GB-BAD0-0000-ZZZZ"
+                    invalid_res = await request("tools/call", name="read_file", arguments={"path": "readme.txt", "session_id": bad_raw})
+                    self.assertTrue(invalid_res["isError"])
+                    self.assertIn("session_id 无效", invalid_res["content"][0]["text"])
+                    self.assertIn("填入凭证", invalid_res["content"][0]["text"])
+                    self.assertNotIn(bad_raw, invalid_res["content"][0]["text"])
+
+                    # 6. Deterministic normalization accepts lowercase, backticks, label prefix, no-hyphen hex
+                    compact_hex = token.replace("GB-", "").replace("-", "").lower()
+                    for variant in (
+                        token.lower(),
+                        f"  `{token}`  ",
+                        f"会话编号：{token.lower()}",
+                        f"gb{compact_hex}",
+                    ):
+                        ok_res = await request("tools/call", name="read_file", arguments={"path": "readme.txt", "session_id": variant})
+                        self.assertFalse(ok_res["isError"], (variant, ok_res))
+                        payload = ok_res.get("structuredContent") or json.loads(ok_res["content"][0]["text"])
+                        self.assertEqual(payload["_session_id"], token)
+
+                    # 7. Echo _session_id across structured tools, read_image (+ _owner_messages), receipt, status, cancel, interruption
+                    scope_res = await request(
+                        "tools/call", name="file_access_scope", arguments={"session_id": token}
+                    )
+                    self.assertFalse(scope_res["isError"], scope_res)
+                    scope_data = scope_res.get("structuredContent") or json.loads(scope_res["content"][0]["text"])
+                    self.assertEqual(scope_data["_session_id"], token)
+                    if "outputSchema" in tools["file_access_scope"]:
+                        jsonschema.validate(scope_data, tools["file_access_scope"]["outputSchema"])
+
+                    img_plain = await request("tools/call", name="read_image", arguments={"path": "dot.gif", "session_id": token})
+                    self.assertFalse(img_plain["isError"], img_plain)
+                    self.assertEqual(json.loads(img_plain["content"][-1]["text"]), {"_session_id": token})
+
+                    native("notes.enqueue", text="图片附注", cid=cid, sessionPath="/app/target")
+                    img_noted = await request("tools/call", name="read_image", arguments={"path": "dot.gif", "session_id": token})
+                    self.assertFalse(img_noted["isError"], img_noted)
+                    img_last = json.loads(img_noted["content"][-1]["text"])
+                    self.assertEqual(img_last["_session_id"], token)
+                    self.assertEqual([n["text"] for n in img_last["_owner_messages"]], ["图片附注"])
+
+                    ask1 = await request("tools/call", name="write_file", arguments={"path": "w1.txt", "content": "a", "session_id": token})
+                    self.assertEqual(ask1["structuredContent"]["_session_id"], token)
+                    jsonschema.validate(ask1["structuredContent"], tools["write_file"]["outputSchema"])
+                    aid1 = ask1["structuredContent"]["id"]
+                    native("approvals.decide", id=aid1, decision="allow_once")
+                    async with asyncio.timeout(5):
+                        while not (project / "w1.txt").exists():
+                            await asyncio.sleep(0.05)
+                    # Persisted approval row must NOT contain _session_id
+                    with Store(state / "control.sqlite3").read_tx() as db:
+                        stored_row = db.execute("SELECT result FROM approvals WHERE id=?", (aid1,)).fetchone()
+                    self.assertNotIn("_session_id", stored_row["result"] or "")
+
+                    st1 = await request("tools/call", name="approval_status", arguments={"id": aid1, "session_id": token})
+                    self.assertEqual(st1["structuredContent"]["_session_id"], token)
+                    self.assertEqual(json.loads(st1["content"][0]["text"])["_session_id"], token)
+
+                    ask2 = await request("tools/call", name="write_file", arguments={"path": "w2.txt", "content": "b", "session_id": token})
+                    aid2 = ask2["structuredContent"]["id"]
+                    canc = await request("tools/call", name="cancel_approval", arguments={"id": aid2, "session_id": token})
+                    self.assertEqual(canc["structuredContent"]["_session_id"], token)
+
+                    native("notes.enqueue", text="叫停", cid=cid, sessionPath="/app/target", mode="steer")
+                    interrupted = await request("tools/call", name="write_file", arguments={"path": "w3.txt", "content": "c", "session_id": token})
+                    self.assertTrue(interrupted["structuredContent"]["interrupted_by_owner"])
+                    self.assertEqual(interrupted["structuredContent"]["_session_id"], token)
+                    jsonschema.validate(interrupted["structuredContent"], tools["write_file"]["outputSchema"])
+
+            asyncio.run(exercise())

@@ -75,8 +75,9 @@ def server_instructions(platform: str | None = None) -> str:
         "`owner` 是用户的补充或转向指令，请按最新指令调整后续动作；其他来源署名表示本机脚本或构建任务回执。"
         "若同时包含 `interrupted_by_owner: true`，本次调用已被用户叫停，请先响应新指令。"
         "仅用于访问本机项目文件、Git 与常规开发命令，不得通过本机命令或脚本主动调用、投递或联系其他自主 AI Agent。"
-        "用户在本聊天提供「会话编号」（例如 GB-XXXX-XXXX-XXXX）后，每次工具调用均须原样填入 session_id 参数，包括审批查询。"
-        "若提示缺少会话编号或凭证，请用户点「填入凭证」并发送后再重试。"
+        "用户在本聊天提供「会话编号」（例如 GB-XXXX-XXXX-XXXX）后，每次工具调用均须原样填入 session_id 参数，包括审批查询；"
+        "已绑定会话的工具返回中也会附带 `_session_id` 方便长对话沿用。"
+        "若本聊天尚未提供会话编号，可传空字符串 `\"\"`；若提示缺少会话编号或凭证，请先核对本聊天编号或 `_session_id` 后重试，未发送过时再请用户点「填入凭证」并发送。"
     )
 
 
@@ -166,6 +167,7 @@ def build_app(
         register_window_screenshot(extensions)
     extensions.capabilities["command"] = True
     extensions.capabilities["sessionTickets"] = True
+    extensions.capabilities["sessionTicketPromote"] = True
     extensions.capabilities["sessionModes"] = True
     extensions.capabilities["sessionProjects"] = True
     extensions.load(plugins)

@@ -105,8 +105,8 @@ _SENSITIVE_KEYS = frozenset({
     "tunneltoken",
 })
 
-_OMIT_DISPLAY_KEYS = frozenset({"session_id", "session_token"})
-_NOISE_RESULT_KEYS = frozenset({"sha256", "before_sha256", "after_sha256", "checkout", "path_rule"})
+_OMIT_DISPLAY_KEYS = frozenset({"session_id", "session_token", "_session_id"})
+_NOISE_RESULT_KEYS = frozenset({"sha256", "before_sha256", "after_sha256", "checkout", "path_rule", "_session_id"})
 _TICKET_PATH_RE = re.compile(r"^/(owner|upload|download)/[^/?#]+")
 
 _ANSI_RESET = "\x1b[0m"

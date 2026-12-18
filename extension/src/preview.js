@@ -29,9 +29,10 @@ const transport = {
   revealFileCard: (fileRef) => mock.revealPath(String(fileRef ?? ""), "acme-web"),
   enqueueNote: (text, mode = "note", cid = "*", options = {}) => mock.enqueueNote(text, mode, cid, options),
   cancelNote: (id) => mock.cancelNote(id),
-  chatTicket: (cid, path, draftToken, lookupOnly = false) =>
+  chatTicket: (cid, path, draftToken, lookupOnly = false, promoteOnly = false) =>
     Promise.resolve({
-      sessionToken: draftToken || "preview-token-0001",
+      sessionToken: promoteOnly ? null : draftToken || "preview-token-0001",
+      ...(promoteOnly ? { promoted: false } : {}),
       cid,
       path,
       lookupOnly: Boolean(lookupOnly),

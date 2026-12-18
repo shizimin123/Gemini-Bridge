@@ -17,6 +17,40 @@ MODES = {"allow", "ask", "deny"}
 SESSION_MODES = {"inherit", "readonly", "ask", "disabled"}
 KEYS = {"read", "write", "delete", "push", "power"}
 TTL = 600
+_TICKET_PREFIX_RE = re.compile(
+    r"^(?:会话编号\s*[：:]|session_id\s*[:=]|session_token\s*[:=])\s*",
+    re.IGNORECASE,
+)
+_GB_TICKET_RE = re.compile(
+    r"^GB[-—–‐\s]?([0-9A-Fa-f]{4})[-—–‐\s]?([0-9A-Fa-f]{4})[-—–‐\s]?([0-9A-Fa-f]{4})$",
+    re.IGNORECASE,
+)
+_UUID_TICKET_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+)
+
+
+def _normalize_session_token(raw: str | None) -> str | None:
+    """Normalize explicit formatting quirks around a session ticket without guessing."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return ""
+    while len(text) >= 2 and text[0] == text[-1] and text[0] in ("`", "'", '"'):
+        text = text[1:-1].strip()
+    stripped_prefix = _TICKET_PREFIX_RE.sub("", text, count=1).strip()
+    if stripped_prefix != text:
+        text = stripped_prefix
+        while len(text) >= 2 and text[0] == text[-1] and text[0] in ("`", "'", '"'):
+            text = text[1:-1].strip()
+    if not text:
+        return ""
+    if match := _GB_TICKET_RE.fullmatch(text):
+        return f"GB-{match.group(1).upper()}-{match.group(2).upper()}-{match.group(3).upper()}"
+    if _UUID_TICKET_RE.fullmatch(text):
+        return text.lower()
+    return text
 
 
 def _is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
@@ -213,13 +247,17 @@ class Store(NoteRouting):
             and cls.resolve_chat_session(db, cid, row_token) is not None
         )
 
-    def chat_ticket(self, instance, cid, path, draft_token=None, *, lookup_only=False):
+    def chat_ticket(self, instance, cid, path, draft_token=None, *, lookup_only=False, promote_only=False):
         """Local control plane only. The first registration opts this connection into ticket checks."""
         permanent = isinstance(path, str) and re.fullmatch(r"/(?:u/\d+/)?app/[\w-]{1,160}", path)
         if not permanent and not (isinstance(path, str) and re.fullmatch(r"draft:[0-9a-f-]{36}", path)):
             raise Problem("invalid_request", self._text("session.invalid_path"))
         if not isinstance(cid, str) or (draft_token is not None and not isinstance(draft_token, str)):
             raise Problem("invalid_request", self._text("session.invalid_connection_or_draft"))
+        if lookup_only and promote_only:
+            raise Problem("invalid_request", self._text("session.invalid_connection_or_draft"))
+        if isinstance(draft_token, str):
+            draft_token = _normalize_session_token(draft_token) or None
         with self.tx() as db:
             if not db.execute("SELECT 1 FROM current_links WHERE instance=? AND cid=?", (instance, cid)).fetchone():
                 raise Problem("not_found", self._text("session.connection_unavailable"))
@@ -227,6 +265,16 @@ class Store(NoteRouting):
                 "SELECT token, mode, project, revision FROM chat_sessions WHERE cid=? AND chat_path=?", (cid, path)
             ).fetchone()
             if row:
+                if promote_only:
+                    if draft_token and row["token"] != draft_token:
+                        return {"sessionToken": None, "promoted": False}
+                    return {
+                        "sessionToken": row["token"],
+                        "mode": row["mode"],
+                        "project": row["project"],
+                        "revision": row["revision"],
+                        "promoted": False,
+                    }
                 if draft_token and row["token"] != draft_token:
                     raise Problem("conflict", self._text("session.draft_mismatch"))
                 return {
@@ -237,6 +285,8 @@ class Store(NoteRouting):
                 }
             if lookup_only:
                 return {"sessionToken": None}
+            if promote_only and (not permanent or not draft_token):
+                return {"sessionToken": None, "promoted": False}
             is_gemini_target = bool(
                 db.execute("SELECT 1 FROM connections WHERE id=? AND label LIKE 'Gemini%'", (cid,)).fetchone()
             )
@@ -248,12 +298,15 @@ class Store(NoteRouting):
                         for tbl in ("active_tool_calls", "last_tool_calls"):
                             db.execute(f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
                                        (path, instance, draft["path"]))
-                    return {
+                    out = {
                         "sessionToken": draft_token,
                         "mode": draft["mode"],
                         "project": draft["project"],
                         "revision": draft["revision"],
                     }
+                    if promote_only:
+                        out["promoted"] = bool(permanent)
+                    return out
                 if permanent and is_gemini_target:
                     prior = db.execute(
                         "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, cs.revision, src.label "
@@ -263,6 +316,8 @@ class Store(NoteRouting):
                         (draft_token,),
                     ).fetchone()
                     if prior is None:
+                        if promote_only:
+                            return {"sessionToken": None, "promoted": False}
                         # Token is unknown in local DB (e.g. after DB reset / reinstall);
                         # mint a fresh server-generated ticket instead of deadlocking the chat.
                         token = self._generate_session_ticket()
@@ -281,12 +336,15 @@ class Store(NoteRouting):
                         )
                         if prior_active:
                             # Keep active same-instance sibling ownership consistent; only promote draft paths.
+                            promoted = False
                             if prior["chat_path"].startswith("draft:"):
                                 existing_perm = db.execute(
                                     "SELECT token FROM chat_sessions WHERE cid=? AND chat_path=?",
                                     (prior["cid"], path),
                                 ).fetchone()
                                 if existing_perm and existing_perm["token"] != draft_token:
+                                    if promote_only:
+                                        return {"sessionToken": None, "promoted": False}
                                     raise Problem("conflict", self._text("session.draft_mismatch"))
                                 db.execute(
                                     "UPDATE chat_sessions SET chat_path=? WHERE cid=? AND token=?",
@@ -297,12 +355,18 @@ class Store(NoteRouting):
                                         f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
                                         (path, instance, prior["chat_path"]),
                                     )
-                            return {
+                                promoted = True
+                            elif promote_only:
+                                return {"sessionToken": None, "promoted": False}
+                            out = {
                                 "sessionToken": draft_token,
                                 "mode": prior["mode"],
                                 "project": prior["project"],
                                 "revision": prior["revision"],
                             }
+                            if promote_only:
+                                out["promoted"] = promoted
+                            return out
                         # Explicit local owner recovery (e.g. after Quick Tunnel restart / re-pair):
                         # rebind this chat's existing Gemini ticket, session mode & bound project to the active connection.
                         db.execute(
@@ -316,14 +380,21 @@ class Store(NoteRouting):
                                     f"UPDATE {tbl} SET chat_path=? WHERE instance=? AND chat_path=?",
                                     (path, instance, prior["chat_path"]),
                                 )
-                        return {
+                        out = {
                             "sessionToken": draft_token,
                             "mode": prior["mode"],
                             "project": prior["project"],
                             "revision": prior["revision"],
                         }
+                        if promote_only:
+                            out["promoted"] = True
+                        return out
+                if promote_only:
+                    return {"sessionToken": None, "promoted": False}
                 key = "session.ticket_mismatch" if permanent else "session.draft_wrong_connection"
                 raise Problem("conflict", self._text(key))
+            if promote_only:
+                return {"sessionToken": None, "promoted": False}
             if permanent and is_gemini_target:
                 stale = db.execute(
                     "SELECT cs.cid, cs.token, cs.mode, cs.project, cs.revision "
@@ -352,10 +423,11 @@ class Store(NoteRouting):
 
     @staticmethod
     def get_chat_session(db, cid, token):
-        if not isinstance(token, str):
+        norm = _normalize_session_token(token)
+        if not norm:
             return None
         row = db.execute(
-            "SELECT cid, chat_path, token, mode, project, revision FROM chat_sessions WHERE cid=? AND token=?", (cid, token)
+            "SELECT cid, chat_path, token, mode, project, revision FROM chat_sessions WHERE cid=? AND token=?", (cid, norm)
         ).fetchone()
         if not row:
             return None
@@ -370,38 +442,43 @@ class Store(NoteRouting):
 
     @classmethod
     def resolve_chat_session(cls, db, cid, token):
-        if session := cls.get_chat_session(db, cid, token):
+        norm = _normalize_session_token(token)
+        if not norm:
+            return None
+        if session := cls.get_chat_session(db, cid, norm):
             return session
-        if isinstance(token, str) and token:
-            row = db.execute(
-                "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, cs.revision "
-                "FROM chat_sessions cs "
-                "JOIN connections target ON target.id=? "
-                "JOIN current_links cl_target ON cl_target.cid=target.id "
-                "JOIN current_links cl_src ON cl_src.cid=cs.cid AND cl_src.instance=cl_target.instance "
-                "JOIN connections src ON src.id=cs.cid "
-                "WHERE cs.token=? AND target.label LIKE 'Gemini%' AND src.label LIKE 'Gemini%' "
-                "LIMIT 1",
-                (cid, token),
-            ).fetchone()
-            if row:
-                return {
-                    "cid": row["cid"],
-                    "path": row["chat_path"],
-                    "token": row["token"],
-                    "mode": row["mode"],
-                    "project": row["project"],
-                    "revision": row["revision"],
-                }
+        row = db.execute(
+            "SELECT cs.cid, cs.chat_path, cs.token, cs.mode, cs.project, cs.revision "
+            "FROM chat_sessions cs "
+            "JOIN connections target ON target.id=? "
+            "JOIN current_links cl_target ON cl_target.cid=target.id "
+            "JOIN current_links cl_src ON cl_src.cid=cs.cid AND cl_src.instance=cl_target.instance "
+            "JOIN connections src ON src.id=cs.cid "
+            "WHERE cs.token=? AND target.label LIKE 'Gemini%' AND src.label LIKE 'Gemini%' "
+            "LIMIT 1",
+            (cid, norm),
+        ).fetchone()
+        if row:
+            return {
+                "cid": row["cid"],
+                "path": row["chat_path"],
+                "token": row["token"],
+                "mode": row["mode"],
+                "project": row["project"],
+                "revision": row["revision"],
+            }
         return None
 
     def check_chat_ticket(self, cid, token):
+        norm = _normalize_session_token(token)
+        is_empty = token is None or norm == ""
         with self.read_tx() as db:
-            if token is None and not db.execute("SELECT 1 FROM chat_sessions WHERE cid=? LIMIT 1", (cid,)).fetchone():
+            if is_empty and not db.execute("SELECT 1 FROM chat_sessions WHERE cid=? LIMIT 1", (cid,)).fetchone():
                 return None
-            if session := self.resolve_chat_session(db, cid, token):
+            if norm and (session := self.resolve_chat_session(db, cid, norm)):
                 return session
-        raise PermissionError(self._text("session.ticket_required"))
+        key = "session.ticket_missing" if is_empty else "session.ticket_invalid"
+        raise PermissionError(self._text(key))
 
     def _stale_session_approvals(self, db, instance, token):
         for apr in db.execute(

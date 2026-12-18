@@ -56,6 +56,7 @@
     "pathReveal": true,
     "fileCards": true,
     "sessionTickets": true,
+    "sessionTicketPromote": true,
     "sessionModes": true,
     "sessionProjects": true,
     "ownerNoteScopes": true,
@@ -262,11 +263,12 @@
 宿主声明 `capabilities.sessionTickets` 后，扩展通过本机 `session.ticket` 请求登记或查询当前聊天的会话凭证：
 
 ```json
-{ "v": 1, "op": "session.ticket", "cid": "conn_xxx", "path": "/app/<chat_id>", "draftToken": "GB-4F8A-9C2E-1B7D", "lookupOnly": false }
+{ "v": 1, "op": "session.ticket", "cid": "conn_xxx", "path": "/app/<chat_id>", "draftToken": "GB-4F8A-9C2E-1B7D", "lookupOnly": false, "promoteOnly": false }
 ```
 
-- `draftToken`（字符串）与 `lookupOnly`（布尔值，默认 `false`）均为可选字段。
+- `draftToken`（字符串）、`lookupOnly`（布尔值，默认 `false`）与 `promoteOnly`（布尔值，默认 `false`）均为可选字段（`lookupOnly` 与 `promoteOnly` 互斥）。
 - **只读查询（`lookupOnly: true`）**：仅查询 `(cid, path)` 是否已登记凭证；已登记时返回 `{ "sessionToken", "mode", "project", "revision" }`，未登记时返回 `{ "sessionToken": null }`，**不**创建新会话、不触发重绑，也不会将该连接切入强制凭证校验模式。
+- **安全只升级（`promoteOnly: true`，需声明 `capabilities.sessionTicketPromote`）**：供扩展自动自愈使用。仅当 `(cid, path)` 已登记或 `draftToken` 命中本地库中可安全升级的 `draft:*` / 断线可重绑会话时才升级并同步迁移 `active_tool_calls`/`last_tool_calls`，返回 `{ "sessionToken", "mode", "project", "revision", "promoted": true | false }`；绝不签发新凭证、不劫持其他正式聊天，也不因未命中而抛错（未命中返回 `{ "sessionToken": null, "promoted": false }`）。
 - **签发与重复领取**：正常调用（`lookupOnly: false`）返回 `{ "sessionToken", "mode", "project", "revision" }`，重复领取返回原值。新凭证采用 `GB-XXXX-XXXX-XXXX` 短码（每个 `X` 为一位大写十六进制字符）；已登记的 UUIDv4 凭证继续有效。
 - **草稿转正**：新聊天先用独立的 `draft:<uuid>` 登记，跳转正式聊天路径后携带首条用户消息里的原 `draftToken` 认领，后端同步将 `chat_path`（及进行中/最近工具调用的 `chat_path`）迁移为正式路径。
 - **跨隧道重启重绑与本地库重置恢复**：
@@ -285,7 +287,7 @@
 
 单独点「填入凭证」时，扩展将编号另起一行追加到已有草稿。扩展也能识别旧消息抬头 `[Gemini Bridge · session_token=<凭证>]`。
 
-连接首次登记会话后，每次 MCP 工具调用（含审批查询和取消）都须将编号原样传入 `session_id`。后端兼容旧参数 `session_token`；两者同时提供时优先使用 `session_id`。凭证须属于当前已认证连接。缺少或无效时，本次工具不执行，用户可点「填入凭证」并发送，再由模型重试。尚未登记任何会话的连接仍可省略凭证。
+连接首次登记会话后，每次 MCP 工具调用（含审批查询和取消）都须将编号原样传入 `session_id` 参数（`tools/list` 已将 `session_id` 列入 `required`；尚未登记任何会话的连接传空字符串 `""` 或省略均可放行）。后端兼容旧参数 `session_token`；两者同时提供时优先使用 `session_id`。已绑定会话的工具返回均会附带 `_session_id`（审批后台落库不写入该字段），方便长上下文对话连续沿用。凭证须属于当前已认证连接；缺少或无效时本次工具不执行，并在区分缺传与无效错误中优先引导核对上下文/`_session_id` 重试或由用户点「填入凭证」后重试。尚未登记任何会话的连接仍可省略或传空凭证。
 
 宿主声明 `capabilities.sessionModes` 后，`dashboard.get` 会返回当前连接已登记的 `chatSessions`（`[{ cid, path, mode, project, revision }]`，不含凭证），本机界面可通过 `session.mode`（`{ "v": 1, "op": "session.mode", "cid", "path", "mode" }`）为指定会话设置收紧模式：
 - `inherit`（默认）：完全沿用 `(cid, project)` 项目权限；

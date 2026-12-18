@@ -5850,47 +5850,221 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
 
   const ACTIVATED_PATHS_KEY = "gemini_bridge_activated_paths_v1";
   const DEACTIVATED_PATHS_KEY = "gemini_bridge_deactivated_paths_v1";
+  const PENDING_HOME_TICKET_KEY = "gemini_bridge_pending_home_ticket_v1";
+  const PENDING_HOME_TICKET_TTL_MS = 10 * 60 * 1000;
   let homeDraftKey = null;
-  let pendingHomeTicket = null;
-  const allUserTurns = () => [...document.querySelectorAll("user-query, [data-message-author-role='user']")];
-  function findExistingTicketInUserTurns(turns = allUserTurns()) {
-    for (const turn of turns) {
-      const token = extractTicketTokens(turn?.textContent || "")[0];
-      if (token) return token;
+  let homeTicketRetryTimer = null;
+  let autoPromoteInFlight = false;
+  const attemptedAutoPromoteKeys = new Set();
+
+  function loadPendingHomeTicket() {
+    try {
+      const raw = globalThis.sessionStorage?.getItem?.(PENDING_HOME_TICKET_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed.cid !== "string" ||
+        !parsed.cid ||
+        typeof parsed.token !== "string" ||
+        !parsed.token ||
+        typeof parsed.marker !== "string" ||
+        !parsed.marker ||
+        !Number.isFinite(parsed.createdAt) ||
+        Date.now() - parsed.createdAt > PENDING_HOME_TICKET_TTL_MS
+      ) {
+        globalThis.sessionStorage?.removeItem?.(PENDING_HOME_TICKET_KEY);
+        return null;
+      }
+      if (isHomeUrlPath(location.pathname || "/")) {
+        const editor = findComposerEditor(document, cachedFound?.pill || null);
+        const editorTokens = editor ? extractTicketTokens(getEditorPlainText(editor)) : [];
+        if (!editorTokens.some((t) => t.toLowerCase() === parsed.token.toLowerCase())) {
+          globalThis.sessionStorage?.removeItem?.(PENDING_HOME_TICKET_KEY);
+          return null;
+        }
+      }
+      return {
+        cid: parsed.cid,
+        token: parsed.token,
+        marker: parsed.marker,
+        createdAt: parsed.createdAt,
+        binding: false,
+        retryAfter: 0,
+        failCount: 0,
+        matchMisses: 0,
+      };
+    } catch {
+      return null;
     }
-    return undefined;
+  }
+
+  function savePendingHomeTicket(pending) {
+    if (!pending) return;
+    try {
+      globalThis.sessionStorage?.setItem?.(
+        PENDING_HOME_TICKET_KEY,
+        JSON.stringify({
+          cid: pending.cid,
+          token: pending.token,
+          marker: pending.marker,
+          createdAt: pending.createdAt,
+        })
+      );
+    } catch {}
+  }
+
+  function clearPendingHomeTicket() {
+    pendingHomeTicket = null;
+    clearTimeout(homeTicketRetryTimer);
+    homeTicketRetryTimer = null;
+    try {
+      globalThis.sessionStorage?.removeItem?.(PENDING_HOME_TICKET_KEY);
+    } catch {}
+  }
+
+  function schedulePendingHomeTicketRetry(delayMs = 800) {
+    if (destroyed || !pendingHomeTicket || document.hidden) return;
+    const curPath = location.pathname || "/";
+    if (isHomeUrlPath(curPath) || !/^\/(?:u\/\d+\/)?app\/[\w-]+$/.test(curPath)) return;
+    clearTimeout(homeTicketRetryTimer);
+    homeTicketRetryTimer = setTimeout(() => {
+      homeTicketRetryTimer = null;
+      if (!destroyed && pendingHomeTicket && !document.hidden) {
+        bindSentHomeTicket(location.pathname || "/");
+      }
+    }, Math.max(200, delayMs));
+  }
+
+  let pendingHomeTicket = loadPendingHomeTicket();
+  const allUserTurns = () => [...document.querySelectorAll("user-query, [data-message-author-role='user']")];
+  function findExistingTicketsInUserTurns(turns = allUserTurns()) {
+    const seen = new Set();
+    const out = [];
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const tokens = extractTicketTokens(turns[i]?.textContent || "");
+      for (let j = tokens.length - 1; j >= 0; j--) {
+        const token = tokens[j];
+        const lower = token.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        out.push(token);
+      }
+    }
+    return out;
+  }
+  function findExistingTicketInUserTurns(turns = allUserTurns()) {
+    return findExistingTicketsInUserTurns(turns)[0];
+  }
+  async function flushPendingSessionProjectAfterBind(cid, curPath, reply = null) {
+    const pendingProj = state.pendingSessionProject;
+    if (
+      destroyed ||
+      !pendingProj ||
+      pendingProj.cid !== cid ||
+      pendingProj.path !== curPath ||
+      !state.dashboard?.projects?.some((p) => p.id === pendingProj.project) ||
+      !canBindSessionProject()
+    ) {
+      return;
+    }
+    if (reply?.project === pendingProj.project) {
+      if (state.pendingSessionProject === pendingProj) state.pendingSessionProject = null;
+      return;
+    }
+    try {
+      const updated = await transport.setSessionProject(cid, curPath, pendingProj.project);
+      rememberSessionProject(updated);
+      if (state.pendingSessionProject === pendingProj) state.pendingSessionProject = null;
+    } catch {}
   }
   function bindSentHomeTicket(pathname) {
     const pending = pendingHomeTicket;
-    if (!pending || isHomeUrlPath(pathname)) return;
-    if ((pending.expires && Date.now() > pending.expires) || !/^\/(?:u\/\d+\/)?app\/[\w-]+$/.test(pathname) ||
-        (pending.path && pending.path !== pathname)) {
-      pendingHomeTicket = null;
+    if (!pending) return;
+    if (pending.createdAt && Date.now() - pending.createdAt > PENDING_HOME_TICKET_TTL_MS) {
+      clearPendingHomeTicket();
       return;
     }
-    pending.path = pathname;
-    pending.expires ??= Date.now() + 30000;
+    if (isHomeUrlPath(pathname) || !/^\/(?:u\/\d+\/)?app\/[\w-]+$/.test(pathname)) return;
     const turns = allUserTurns();
     const matched = turns.some((turn) => {
       const txt = turn?.textContent || "";
       return txt.includes(pending.marker) || extractTicketTokens(txt).some((t) => t.toLowerCase() === pending.token.toLowerCase());
     });
     if (!matched) {
+      if (!pending.binding) {
+        pending.matchMisses = (pending.matchMisses || 0) + 1;
+        if (pending.matchMisses <= 12) {
+          schedulePendingHomeTicketRetry(pending.matchMisses <= 3 ? 600 : 1500);
+        }
+      }
       return;
     }
-    if (pending.binding || (pending.retryAfter && Date.now() < pending.retryAfter)) return;
+    pending.matchMisses = 0;
+    if (pending.binding || (pending.retryAfter && Date.now() < pending.retryAfter)) {
+      if (!pending.binding && pending.retryAfter) {
+        schedulePendingHomeTicketRetry(Math.max(200, pending.retryAfter - Date.now()));
+      }
+      return;
+    }
     pending.binding = true;
     // Bind only if the user's sent message contains this tab's pending ticket.
     // Clear pendingHomeTicket only after backend confirmation so transient failures can retry.
     transport.chatTicket(pending.cid, pathname, pending.token)
-      .then(() => {
-        if (pendingHomeTicket === pending) pendingHomeTicket = null;
-        if (!destroyed) refreshAll(false, true);
+      .then(async (reply) => {
+        if (pendingHomeTicket === pending) clearPendingHomeTicket();
+        if (!destroyed) {
+          await flushPendingSessionProjectAfterBind(pending.cid, pathname, reply);
+          if (!destroyed) refreshAll(false, true);
+        }
       })
       .catch(() => {
         pending.binding = false;
-        pending.retryAfter = Date.now() + 2000;
+        pending.failCount = (pending.failCount || 0) + 1;
+        const backoffMs = Math.min(10000, 1000 * (2 ** Math.min(pending.failCount - 1, 3)));
+        pending.retryAfter = Date.now() + backoffMs;
+        schedulePendingHomeTicketRetry(backoffMs);
       });
+  }
+  async function tryAutoPromoteChatTicket(dash = state.dashboard) {
+    if (destroyed || autoPromoteInFlight) return;
+    const curPath = location.pathname || "/";
+    if (isHomeUrlPath(curPath) || !/^\/(?:u\/\d+\/)?app\/[\w-]+$/.test(curPath)) return;
+    bindSentHomeTicket(curPath);
+    if (pendingHomeTicket?.binding) return;
+    const cid = state.selectedConnectionId || dash?.connections?.[0]?.id || "";
+    if (!cid || !dash?.capabilities?.sessionTicketPromote || typeof transport.chatTicket !== "function") return;
+    if (currentChatSession(dash)) return;
+    const candidates = findExistingTicketsInUserTurns().slice(0, 3).filter((token) => {
+      const key = `${cid}\0${curPath}\0${token.toLowerCase()}`;
+      return !attemptedAutoPromoteKeys.has(key);
+    });
+    if (candidates.length === 0) return;
+    autoPromoteInFlight = true;
+    try {
+      for (const candidate of candidates) {
+        if (destroyed || (location.pathname || "/") !== curPath) return;
+        const key = `${cid}\0${curPath}\0${candidate.toLowerCase()}`;
+        const reply = await transport.chatTicket(cid, curPath, candidate, false, true);
+        if (destroyed) return;
+        if (reply?.sessionToken) {
+          if (pendingHomeTicket?.token?.toLowerCase() === reply.sessionToken.toLowerCase()) {
+            clearPendingHomeTicket();
+          }
+          await flushPendingSessionProjectAfterBind(cid, curPath, reply);
+          if (!destroyed) refreshAll(false, true);
+          return;
+        }
+        if (attemptedAutoPromoteKeys.size >= 200) {
+          attemptedAutoPromoteKeys.clear();
+        }
+        attemptedAutoPromoteKeys.add(key);
+      }
+    } catch {
+      // Auto-promote is best-effort; ignore transient errors and let future cycles retry.
+    } finally {
+      autoPromoteInFlight = false;
+    }
   }
   async function fillCurrentChatTicket(...args) {
     if (state.sessionProjectSaving) throw new Error(tr("overlay.errSessionProjectFailed"));
@@ -5947,7 +6121,17 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     }
     fillChatTicketDraft(editor, reply.sessionToken, document, { headerMode });
     if (isHomeUrlPath(pathname)) {
-      pendingHomeTicket = { cid, token: reply.sessionToken, marker: formatTicketMarker(reply.sessionToken) };
+      pendingHomeTicket = {
+        cid,
+        token: reply.sessionToken,
+        marker: formatTicketMarker(reply.sessionToken),
+        createdAt: Date.now(),
+        binding: false,
+        retryAfter: 0,
+        failCount: 0,
+        matchMisses: 0,
+      };
+      savePendingHomeTicket(pendingHomeTicket);
     }
     showToast(tr("overlay.toastTokenFilled"), "ok");
     refreshAll(false, true);
@@ -6228,7 +6412,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     });
     state.connectorDraftActive = false;
     state.pendingHomeActivatedAt = 0;
-    pendingHomeTicket = null;
+    clearPendingHomeTicket();
     homeDraftKey = null;
     unmarkChatPathActivated(curPath);
     state.connectorPicker = null;
@@ -7004,7 +7188,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     const pathChanged = curPath !== lastPathname;
     if (pathChanged) {
       homeDraftKey = null;
-      if (isHomeUrlPath(curPath)) pendingHomeTicket = null;
+      if (isHomeUrlPath(curPath)) clearPendingHomeTicket();
       const prevPath = lastPathname;
       lastPathname = curPath;
       forceRescan = true;
@@ -11219,6 +11403,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (destroyed || seq !== refreshSeq) return;
       syncPolicySelection(resetDraft);
       ensureRunningPoll();
+      void tryAutoPromoteChatTicket(dash);
     } catch (error) {
       if (destroyed || seq !== refreshSeq) return;
       state.transportError = error?.message || tr("overlay.errNotConnected");
@@ -11615,6 +11800,7 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     hijackStyle?.remove();
     clearTimeout(toastTimer);
     clearTimeout(mutateTimer);
+    clearTimeout(homeTicketRetryTimer);
     clearInterval(pollTimer);
     clearInterval(routeWatchTimer);
     clearTimeout(liveTimer);

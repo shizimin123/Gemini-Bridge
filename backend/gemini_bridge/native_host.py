@@ -126,7 +126,7 @@ def dispatch(request, directory=None):
         if op == "notes.enqueue":
             fields[op] |= set(request) & {"mode", "cid", "from", "scope", "sessionPath"}
         if op == "session.ticket":
-            fields[op] |= set(request) & {"draftToken", "lookupOnly"}
+            fields[op] |= set(request) & {"draftToken", "lookupOnly", "promoteOnly"}
         if op == "approvals.list" and "cursor" in request:
             fields[op] = {"cursor"}
         if request.keys() != fields[op] | {"v", "op"}:
@@ -151,10 +151,13 @@ def dispatch(request, directory=None):
             if not store.catalog(instance).get("capabilities", {}).get("sessionTickets"):
                 return error("unavailable", t("native.update_helper", directory=directory))
             lookup = request.get("lookupOnly", False)
-            if type(lookup) is not bool:
+            promote = request.get("promoteOnly", False)
+            if type(lookup) is not bool or type(promote) is not bool or (lookup and promote):
                 return error("invalid_request", t("native.invalid_lookup", directory=directory))
+            if promote and not store.catalog(instance).get("capabilities", {}).get("sessionTicketPromote"):
+                return error("unavailable", t("native.update_helper", directory=directory))
             data = store.chat_ticket(instance, request["cid"], request["path"], request.get("draftToken"),
-                                     lookup_only=lookup)
+                                     lookup_only=lookup, promote_only=promote)
         elif op == "session.mode":
             if not store.catalog(instance).get("capabilities", {}).get("sessionModes"):
                 return error("unavailable", t("native.update_helper", directory=directory))

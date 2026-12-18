@@ -75,6 +75,7 @@ class ProtectedMCP(FastMCP):
                 "id": {"type": "string"},
                 "status": {"const": "pending"},
                 "next": {"type": "string"},
+                "_session_id": {"type": "string"},
             },
         }
         messages = {"type": "array", "items": {"type": "object", "properties": {
@@ -82,17 +83,38 @@ class ProtectedMCP(FastMCP):
         }}}
         interrupted = {
             "type": "object", "required": ["interrupted_by_owner", "_owner_messages"],
-            "properties": {"interrupted_by_owner": {"const": True}, "_owner_messages": messages},
+            "properties": {
+                "interrupted_by_owner": {"const": True},
+                "_owner_messages": messages,
+                "_session_id": {"type": "string"},
+            },
         }
         for tool in tools:
-            tool.inputSchema = {**tool.inputSchema, "properties": {
-                **tool.inputSchema.get("properties", {}),
-                "session_id": {"type": "string", "description": "本聊天的会话编号（当用户消息中包含「会话编号：...」时原样填入）。"},
-            }}
+            required = list(tool.inputSchema.get("required") or [])
+            if "session_id" not in required:
+                required.append("session_id")
+            tool.inputSchema = {
+                **tool.inputSchema,
+                "required": required,
+                "properties": {
+                    **tool.inputSchema.get("properties", {}),
+                    "session_id": {
+                        "type": "string",
+                        "description": (
+                            "本聊天的会话编号（当用户消息中包含「会话编号：...」或上一次工具返回包含 `_session_id` 时原样填入；"
+                            "若本聊天尚未提供会话编号，可传空字符串 \"\"）。"
+                        ),
+                    },
+                },
+            }
             if tool.outputSchema:
                 original = dict(tool.outputSchema)
                 definitions = original.pop("$defs", None)
-                original["properties"] = {**original.get("properties", {}), "_owner_messages": messages}
+                original["properties"] = {
+                    **original.get("properties", {}),
+                    "_owner_messages": messages,
+                    "_session_id": {"type": "string"},
+                }
                 variants = [original, interrupted]
                 if tool.name not in ("approval_status", "cancel_approval"):
                     variants.append(receipt)
@@ -271,16 +293,21 @@ class Permissions:
         arguments = dict(raw_args)
         session_id = arguments.pop("session_id", None)
         legacy_token = arguments.pop("session_token", None)
-        session = self.store.check_chat_ticket(cid, session_id if session_id is not None else legacy_token)
-        sess_ctx = current_session.set(session)
         started = time.monotonic()
+        try:
+            session = self.store.check_chat_ticket(cid, session_id if session_id is not None else legacy_token)
+        except Exception as exc:
+            log_mcp_start(cid, name, raw_args, session=None)
+            log_mcp_end(cid, name, int((time.monotonic() - started) * 1000), error=exc)
+            raise
+        sess_ctx = current_session.set(session)
         log_mcp_start(cid, name, raw_args, session=session)
         try:
             with self.projects.snapshot(default_project=self._bound_project(session)):
                 try:
                     result = await self._snapshot_call(cid, name, arguments, session=session)
                     log_mcp_end(cid, name, int((time.monotonic() - started) * 1000), result=result)
-                    return result
+                    return self.attach_session_id(result, session)
                 except Exception as exc:
                     notes = self.store.claim_pending_notes(
                         self._session_cid(cid, session), name, session["token"] if session else None
@@ -291,9 +318,59 @@ class Permissions:
                     result = types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=str(exc))])
                     attached = self.attach_notes(result, notes)
                     log_mcp_end(cid, name, int((time.monotonic() - started) * 1000), result=attached)
-                    return attached
+                    return self.attach_session_id(attached, session)
         finally:
             current_session.reset(sess_ctx)
+
+    @staticmethod
+    def _parse_json_dict(block):
+        if isinstance(block, types.TextContent) and isinstance(block.text, str):
+            text = block.text.lstrip()
+            if text.startswith("{"):
+                try:
+                    loaded = json.loads(text)
+                    if isinstance(loaded, dict):
+                        return loaded
+                except ValueError:
+                    return None
+        return None
+
+    @classmethod
+    def attach_session_id(cls, result, session):
+        """Echo the bound session token in the MCP response without mutating stored/logged payloads."""
+        token = session.get("token") if isinstance(session, dict) else None
+        if not token:
+            return result
+        if isinstance(result, dict):
+            return {**result, "_session_id": token}
+        if not isinstance(result, types.CallToolResult):
+            return result
+        content = list(result.content or [])
+        structured = dict(result.structuredContent) if isinstance(result.structuredContent, dict) else None
+        if structured is not None:
+            orig_keys = set(structured.keys())
+            structured["_session_id"] = token
+            if len(content) == 1 and (first := cls._parse_json_dict(content[0])) is not None:
+                first["_session_id"] = token
+                content[0] = types.TextContent(type="text", text=json.dumps(first, ensure_ascii=False))
+            elif len(content) >= 1 and (first := cls._parse_json_dict(content[0])) is not None and set(first.keys()) == orig_keys:
+                first["_session_id"] = token
+                content[0] = types.TextContent(type="text", text=json.dumps(first, ensure_ascii=False))
+            elif len(content) >= 1 and (last := cls._parse_json_dict(content[-1])) is not None and "_owner_messages" in last:
+                last["_session_id"] = token
+                content[-1] = types.TextContent(type="text", text=json.dumps(last, ensure_ascii=False))
+            else:
+                content.append(types.TextContent(type="text", text=json.dumps({"_session_id": token}, ensure_ascii=False)))
+            return types.CallToolResult(content=content, structuredContent=structured, isError=result.isError)
+        if len(content) == 1 and (first := cls._parse_json_dict(content[0])) is not None:
+            first["_session_id"] = token
+            content[0] = types.TextContent(type="text", text=json.dumps(first, ensure_ascii=False))
+        elif len(content) >= 1 and (last := cls._parse_json_dict(content[-1])) is not None and "_owner_messages" in last:
+            last["_session_id"] = token
+            content[-1] = types.TextContent(type="text", text=json.dumps(last, ensure_ascii=False))
+        else:
+            content.append(types.TextContent(type="text", text=json.dumps({"_session_id": token}, ensure_ascii=False)))
+        return types.CallToolResult(content=content, structuredContent=None, isError=result.isError)
 
     @staticmethod
     def attach_notes(result, notes, raw=None):

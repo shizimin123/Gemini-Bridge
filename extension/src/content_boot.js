@@ -140,8 +140,14 @@
         ...(options?.from ? { from: options.from } : {}),
       }),
     cancelNote: (id) => sendOp("notes.cancel", { id }),
-    chatTicket: (cid, path, draftToken, lookupOnly = false) =>
-      sendOp("session.ticket", { cid, path, lookupOnly, ...(draftToken ? {draftToken} : {}) }),
+    chatTicket: (cid, path, draftToken, lookupOnly = false, promoteOnly = false) =>
+      sendOp("session.ticket", {
+        cid,
+        path,
+        lookupOnly,
+        ...(promoteOnly ? { promoteOnly: true } : {}),
+        ...(draftToken ? { draftToken } : {}),
+      }),
     setSessionMode: (cid, path, mode) => sendOp("session.mode", { cid, path, mode }),
     setSessionProject: (cid, path, project) => sendOp("session.project", { cid, path, project }),
     checkUpdate: (force = false) => sendOp("update.check", { force: Boolean(force) }),

@@ -242,7 +242,7 @@ async function handleOperation(message, sender) {
     case "notes.cancel":
       return cancelNote(message.id);
     case "session.ticket":
-      return chatTicket(message.cid, message.path, message.draftToken, message.lookupOnly);
+      return chatTicket(message.cid, message.path, message.draftToken, message.lookupOnly, Boolean(message.promoteOnly));
     case "session.mode":
       return setSessionMode(message.cid, message.path, message.mode);
     case "session.project":

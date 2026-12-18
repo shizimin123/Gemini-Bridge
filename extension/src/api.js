@@ -199,8 +199,14 @@ export const enqueueNote = (text, mode = "note", cid = "*", options = {}) =>
 
 export const cancelNote = (id) => request("notes.cancel", { id });
 
-export const chatTicket = (cid, path, draftToken, lookupOnly = false) =>
-  request("session.ticket", { cid, path, lookupOnly, ...(draftToken ? { draftToken } : {}) });
+export const chatTicket = (cid, path, draftToken, lookupOnly = false, promoteOnly = false) =>
+  request("session.ticket", {
+    cid,
+    path,
+    lookupOnly,
+    ...(promoteOnly ? { promoteOnly: true } : {}),
+    ...(draftToken ? { draftToken } : {}),
+  });
 
 export const setSessionMode = (cid, path, mode) =>
   request("session.mode", { cid, path, mode });
