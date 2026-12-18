@@ -117,6 +117,53 @@ class WindowsPolicies(unittest.TestCase):
         self.assertEqual(status2, "succeeded")
         self.assertEqual(log2, "only-stdout")
 
+    def test_short_job_id_and_lookup_hints_isolated_by_cid(self):
+        from types import SimpleNamespace
+        from gemini_bridge.command_runtime import _JOB_ID_ALPHABET, CommandJobs, Job
+
+        async def exercise():
+            jobs = CommandJobs()
+            seen = set()
+            for _ in range(100):
+                jid = jobs._new_job_id()
+                self.assertEqual(len(jid), 3)
+                self.assertTrue(set(jid) <= set(_JOB_ID_ALPHABET))
+                self.assertFalse(set(jid) & set("01ilo"))
+                seen.add(jid)
+            self.assertGreater(len(seen), 90)
+
+            dummy_proc = SimpleNamespace(returncode=0)
+            jobs.jobs["ab2"] = Job("ab2", "cid-a", "proj", Path("."), dummy_proc)
+            with patch("gemini_bridge.command_runtime.secrets.choice", side_effect=["a", "b", "2", "k", "7", "m"]):
+                self.assertEqual(jobs._new_job_id(), "k7m")
+
+            self.assertIs(jobs.lookup("  ab2  ", "cid-a"), jobs.jobs["ab2"])
+
+            for i in range(6):
+                jid = f"fa{i + 2}"
+                j = Job(jid, "cid-a", "proj", Path("."), dummy_proc)
+                j.done.set()
+                jobs.jobs[jid] = j
+            jobs.jobs["rb9"] = Job("rb9", "cid-b", "proj", Path("."), dummy_proc)
+
+            with self.assertRaises(PermissionError) as ctx_miss:
+                jobs.lookup("zzz", "cid-a")
+            msg = str(ctx_miss.exception)
+            self.assertIn("Running job_id(s): ab2", msg)
+            self.assertIn("recent finished: fa7, fa6, fa5, fa4, fa3", msg)
+            self.assertNotIn("fa2", msg)
+            self.assertNotIn("rb9", msg)
+
+            with self.assertRaises(PermissionError) as ctx_cross:
+                jobs.lookup("rb9", "cid-a")
+            self.assertNotIn("rb9", str(ctx_cross.exception))
+
+            with self.assertRaises(PermissionError) as ctx_empty:
+                jobs.lookup("zzz", "cid-none")
+            self.assertEqual(str(ctx_empty.exception), "Unknown command job for this connection.")
+
+        asyncio.run(exercise())
+
 
 @unittest.skipUnless(os.name == "nt", "requires Windows")
 class WindowsRuntime(unittest.TestCase):

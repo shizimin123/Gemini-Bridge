@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -29,6 +30,7 @@ MAX_HISTORY = 32
 LOG_LIMIT = 256_000
 WINDOWS_TERMINATE_TIMEOUT = 3.0
 WINDOWS_DRAIN_TIMEOUT = 1.5
+_JOB_ID_ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
 
 _ERROR_LINE_RE = re.compile(
     r"(?:"
@@ -251,10 +253,28 @@ class CommandJobs:
         self.starting = 0
         self._watch_tasks = set()
 
+    def _new_job_id(self) -> str:
+        # 3 位去歧义短 ID 避免长上下文抄错（权限靠 cid 隔离，内存仅保留小窗口）。
+        for _ in range(32):
+            candidate = "".join(secrets.choice(_JOB_ID_ALPHABET) for _ in range(3))
+            if candidate not in self.jobs:
+                return candidate
+        return uuid.uuid4().hex[:6]
+
     def lookup(self, job_id, cid):
         job = self.jobs.get(job_id)
+        if job is None and isinstance(job_id, str):
+            job = self.jobs.get(job_id.strip())
         if job is None or job.cid != cid:
-            raise PermissionError("Unknown command job for this connection.")
+            running = [jid for jid, item in self.jobs.items() if item.cid == cid and not item.done.is_set()]
+            recent = [jid for jid, item in reversed(self.jobs.items()) if item.cid == cid and item.done.is_set()][:5]
+            parts = []
+            if running:
+                parts.append(f"Running job_id(s): {', '.join(running)}")
+            if recent:
+                parts.append(f"{'recent finished' if running else 'Recent finished job_id(s)'}: {', '.join(recent)}")
+            hint = f" {'; '.join(parts)}." if parts else ""
+            raise PermissionError(f"Unknown command job for this connection.{hint}")
         return job
 
     async def run(self, command, cwd, cid, project, timeout, background, bind_job=None, prepare_command=None):
@@ -304,7 +324,7 @@ class CommandJobs:
                         if handle is not None:
                             handle.close()
                         raise
-                    job = Job(uuid.uuid4().hex, cid, project, cwd, proc, windows_job=handle)
+                    job = Job(self._new_job_id(), cid, project, cwd, proc, windows_job=handle)
                     self.jobs[job.id] = job
                     watch_task = asyncio.create_task(self.watch(job))
                     self._watch_tasks.add(watch_task)
