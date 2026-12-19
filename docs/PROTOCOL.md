@@ -333,11 +333,16 @@
 
 ### 3.2 核心通用命令行执行（`run_command` / `command_status` / `stop_command`）
 - 默认启用（无需额外启动参数），归属核心权限键 `command`（三态：`deny` / `ask` / `allow`）与按项目保存的同类白名单数组 `commandAllowPrefixes`（如 `["npm", "pytest"]`）；
-- **工具集（3 个）**：
-  - `run_command(command, cwd=".", timeout_seconds=60, background=False, project=None, worktree=None)` 在指定项目或其子目录 `cwd` 内执行命令。前台默认等待 60 秒，长测试可用 `timeout_seconds=1800` 等待最多 30 分钟。在等待时间内结束会直接返回 `exit_code`、`stdout_tail`、`stderr_tail` 和 `elapsed_seconds`。设置 `background=True` 或等待到期时命令仍在运行，会返回 `job_id`，命令继续在后台执行。
-  - `command_status(job_id, tail_bytes=8000)`：只读查询运行状态、退出码与最新输出日志；
+- **工具集（5 个）**：
+  - `run_command(command, cwd=".", timeout_seconds=45, background=False, project=None, worktree=None)` 在指定项目或其子目录 `cwd` 内执行命令。单次 HTTP 同步等待上限 45 秒；长测试可用 `timeout_seconds=1800` 保持后台运行并返回 `job_id`。
+  - `run_commands(commands, timeout_seconds=45, background=False, concurrency=4, output_mode="compact", project=None, worktree=None)`：并发执行 1–6 条独立命令，共享 45 秒前台等待预算；`output_mode="compact"` 对成功项返回紧凑尾部、对失败/运行中项返回详细尾部与 `error_highlights`，未启动项标记 `state="not_run"`。
+  - `command_status(job_id, tail_bytes=8000)`：只读查询单个作业的运行状态、退出码与最新输出日志；
+  - `commands_status(job_ids, wait_seconds=0, wait_mode="all", tail_bytes=4000, mode="tail")`：批量查询并等待 1–12 个后台作业（`wait_mode` 支持 `"any"` 或 `"all"`），严格按连接隔离；
   - `stop_command(job_id)`：终止该命令的进程会话并保留最后日志。命令及仍在该会话内的子进程会一并停止。
-- 前台命令尚未返回时，同一连接发出的 MCP 取消通知会按请求 ID 停止该命令。已返回后台作业号的命令通过 `stop_command` 停止。
+- **关联批量能力**：
+  - `patch_project_files` / `write_project_files` 支持可选 `verify`、`verify_cwd`、`verify_timeout_seconds`，落盘成功后在同一轮次直接运行快速校验（`dry_run=True` 或写入失败自动跳过；校验异常不会丢弃已落盘文件结果）。若 `command` 未放行且进入审批，卡片仅提供单次放行（`allowOptions: []`），绝不借文件审批静默放开命令权限。
+  - `batch_search` 支持最多 12 条并发查询，并支持 `mode="git"` 只读仓库查询（复用 `git_read` / `scoped_git` 安全白名单；非法或越权 Git 参数会在执行前整批拒绝）。
+- 前台命令尚未返回时，同一连接发出的 MCP 取消通知会按请求 ID 停止该命令（含 `run_commands` 与带 `verify` 的批量编辑）。已返回后台作业号的命令通过 `stop_command` 停止。
 - **权限与风险判定**：
   - 常规「审批」预设对应 `command: "ask"`（`commandAllowPrefixes: []`）；「完全放开」预设对应 `command: "allow"`；
   - 项目决定授权归属和初始目录。命令以本机账号运行，可访问该账号有权访问的项目外文件和系统资源。已授权作业的状态和停止操作只对原连接开放。

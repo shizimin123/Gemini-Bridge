@@ -7820,7 +7820,14 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
     );
 
     const cmdBox = el("div", { class: "gb-cmd-box" });
-    if (typeof item.command === "string" && item.command.trim()) {
+    const hasCommand = typeof item.command === "string" && item.command.trim();
+    const hasTargets = Array.isArray(item.targets) && item.targets.length > 0;
+    const isCommandAction = item.action === "run_command" || item.action === "run_commands";
+    if (!hasCommand || (!isCommandAction && hasTargets)) {
+      const targetLine = hasTargets ? item.targets.join("  ·  ") : item.action;
+      cmdBox.append(el("div", { class: "gb-cmd-path", text: targetLine }));
+    }
+    if (hasCommand) {
       cmdBox.append(
         el("div", { class: "gb-cmd-code" }, [
           el("span", { class: "gb-cmd-prompt", text: "$", "aria-hidden": "true" }),
@@ -7830,9 +7837,6 @@ export function mountGeminiBridgeOverlay({ transport, theme = "dark", shadowMode
       if (item.cwd) {
         cmdBox.append(el("div", { class: "gb-cmd-cwd", text: tr("overlay.cmdCwd", { cwd: item.cwd }) }));
       }
-    } else {
-      const targetLine = Array.isArray(item.targets) && item.targets.length > 0 ? item.targets.join("  ·  ") : item.action;
-      cmdBox.append(el("div", { class: "gb-cmd-path", text: targetLine }));
     }
     if (item.impact) cmdBox.append(el("p", { class: "gb-cmd-impact", text: item.impact }));
     inner.append(cmdBox);

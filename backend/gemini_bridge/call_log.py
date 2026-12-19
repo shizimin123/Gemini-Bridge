@@ -39,7 +39,9 @@ TOOL_ACTION_LABELS = {
     "task_status": "查看任务日志与状态",
     "cancel_task": "取消运行中的任务",
     "run_command": "运行命令行",
+    "run_commands": "批量并行运行命令",
     "command_status": "查看命令日志与状态",
+    "commands_status": "批量查看命令日志与状态",
     "stop_command": "停止运行中的命令",
     "shutdown_pc": "关机（影响整台电脑）",
     "suspend_pc": "待机 / 睡眠（影响整台电脑）",
@@ -337,7 +339,8 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
         names = [n for n in _distinct_short_names(raw_paths) if n]
         preview = ", ".join(names[:3]) + ("..." if len(names) > 3 else "")
         dry = " [dry_run]" if args.get("dry_run") else ""
-        return f"{len(items)} 个文件 ({preview}){dry}" if preview else f"{len(items)} 个文件{dry}"
+        verify = f" [verify: {_truncate_str(_compact_text(str(args['verify'])), 40)}]" if args.get("verify") else ""
+        return f"{len(items)} 个文件 ({preview}){dry}{verify}" if preview else f"{len(items)} 个文件{dry}{verify}"
 
     if name == "file_outline":
         paths = args.get("paths") if isinstance(args.get("paths"), list) else []
@@ -386,6 +389,25 @@ def summarize_args(name: str, arguments, *, short_path: bool = False) -> str:
         cwd = str(args.get("cwd") or ".").strip()
         bg = " [bg]" if args.get("background") else ""
         return f"$ {cmd} @ {_display_path(cwd, short_path=short_path)}{bg}" if cwd and cwd != "." else f"$ {cmd}{bg}"
+
+    if name == "run_commands":
+        cmds = args.get("commands") if isinstance(args.get("commands"), list) else []
+        labels = [
+            _truncate_str(_compact_text(str(c.get("name") or c.get("command") or "")), 24)
+            for c in cmds[:3]
+            if isinstance(c, dict)
+        ]
+        preview = ", ".join(x for x in labels if x) + ("..." if len(cmds) > 3 else "")
+        bg = " [bg]" if args.get("background") else ""
+        return f"{len(cmds)} 条命令 ({preview}){bg}" if preview else f"{len(cmds)} 条命令{bg}"
+
+    if name == "commands_status":
+        job_ids = args.get("job_ids") if isinstance(args.get("job_ids"), list) else []
+        parts = [f"jobs={','.join(str(x) for x in job_ids[:4])}{'...' if len(job_ids) > 4 else ''}"]
+        wait_s = args.get("wait_seconds")
+        if isinstance(wait_s, (int, float)) and wait_s > 0:
+            parts.append(f"wait={wait_s:g}s({args.get('wait_mode', 'all')})")
+        return " ".join(parts)
 
     if name in ("git_read", "git_exec"):
         sub = args.get("action") or args.get("subcommand") or ""
@@ -504,10 +526,12 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_items = [r for r in results if isinstance(r, dict) and r.get("ok")]
         err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
-        hit_total = sum(len(r.get("matches") or []) for r in ok_items)
+        git_count = sum(1 for r in ok_items if r.get("mode") == "git")
+        hit_total = sum(len(r.get("matches") or []) for r in ok_items if r.get("mode") != "git")
         partial_count = sum(1 for r in ok_items if r.get("partial"))
+        git_suffix = f", git {git_count} 项" if git_count else ""
         partial_suffix = f" (部分超时 {partial_count})" if partial_count else ""
-        return f"成功 {len(ok_items)}/{len(results)} 个查询，共命中 {hit_total} 处{partial_suffix}{_format_batch_error_suffix(err_items)}"
+        return f"成功 {len(ok_items)}/{len(results)} 个查询，共命中 {hit_total} 处{git_suffix}{partial_suffix}{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "search_files" and "matches" in data:
         matches = data.get("matches") if isinstance(data.get("matches"), list) else []
@@ -535,17 +559,32 @@ def _summarize_tool_dict(tool_name: str | None, data: dict, *, short_path: bool,
         preview = f" ({', '.join(names)}{'...' if len(ok_items) > 2 else ''})" if names else ""
         return f"成功 {len(ok_items)}/{len(results)} 个文件{preview}{_format_batch_error_suffix(err_items)}"
 
+    if tool_name in ("run_commands", "commands_status") and isinstance(data.get("summary"), dict):
+        s = data["summary"]
+        parts = [f"成功 {s.get('succeeded', 0)}/{s.get('total', 0)}"]
+        if s.get("failed"):
+            parts.append(f"失败 {s['failed']}")
+        if s.get("running"):
+            parts.append(f"运行中 {s['running']}")
+        if s.get("not_run"):
+            parts.append(f"未启动 {s['not_run']}")
+        return " · ".join(parts)
+
     if tool_name == "write_project_files" and "results" in data:
         results = data.get("results") if isinstance(data.get("results"), list) else []
         ok_count = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
         err_items = [r for r in results if isinstance(r, dict) and not r.get("ok")]
-        return f"写入 {ok_count}/{len(results)} 个文件{_format_batch_error_suffix(err_items)}"
+        v = data.get("verify") if isinstance(data.get("verify"), dict) else None
+        vsuffix = f" · verify={v.get('state') or ('skipped' if v.get('skipped') else '-')}" if v else ""
+        return f"写入 {ok_count}/{len(results)} 个文件{vsuffix}{_format_batch_error_suffix(err_items)}"
 
     if tool_name == "patch_project_files" and "files" in data:
         files = data.get("files") if isinstance(data.get("files"), list) else []
         changed = sum(1 for f in files if isinstance(f, dict) and f.get("changed"))
         verb = "已应用" if data.get("written") else "预览"
-        return f"{verb} {changed}/{len(files)} 个文件"
+        v = data.get("verify") if isinstance(data.get("verify"), dict) else None
+        vsuffix = f" · verify={v.get('state') or ('skipped' if v.get('skipped') else '-')}" if v else ""
+        return f"{verb} {changed}/{len(files)} 个文件{vsuffix}"
 
     if tool_name == "apply_patch" and "path" in data:
         return f"补丁已应用 ({_display_path(data['path'], short_path=short_path)})"
@@ -606,6 +645,17 @@ def summarize_result(
     state = data.get("state")
     if is_error:
         status = "failed"
+    elif isinstance(data.get("summary"), dict) and "running" in data["summary"] and "failed" in data["summary"]:
+        summary = data["summary"]
+        if summary.get("running", 0) > 0:
+            status = "running"
+        elif summary.get("failed", 0) > 0 or summary.get("not_run", 0) > 0:
+            status = "failed"
+        else:
+            status = "succeeded"
+    elif isinstance(data.get("verify"), dict) and data["verify"].get("state") in ("running", "failed", "cancelled", "timed_out", "interrupted"):
+        vstate = data["verify"]["state"]
+        status = "running" if vstate == "running" else "failed"
     elif data.get("timed_out") or state == "timed_out":
         status = "timed_out"
     elif state in ("cancelled", "interrupted"):

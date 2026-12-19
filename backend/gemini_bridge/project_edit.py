@@ -629,6 +629,45 @@ def _read_batch(projects, files, project, worktree):
     return {"checkout": str(checkout), "results": results}
 
 
+async def _run_verify(mcp, projects, project, worktree, verify, verify_cwd, verify_timeout_seconds) -> dict:
+    """Run an optional post-edit verification command without discarding committed file writes on failure."""
+    permissions = getattr(mcp, "permissions", None)
+    cid = scope = None
+    verify_dir = None
+    try:
+        jobs = getattr(mcp, "command_jobs", None)
+        if jobs is None:
+            raise RuntimeError("Command runner is unavailable for verify.")
+        cid, scope, _ = permissions.current_call()
+        _, _, checkout = projects.select(project, worktree)
+        verify_dir = projects.path(checkout, verify_cwd)
+        verify_res = await jobs.run(
+            verify,
+            verify_dir,
+            cid,
+            scope.project,
+            verify_timeout_seconds,
+            False,
+            bind_job=getattr(permissions, "bind_job", None),
+            prepare_command=getattr(permissions, "prepare_command", None),
+        )
+        return verify_res.model_dump()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return {
+            "job_id": None,
+            "project": scope.project if scope is not None else (project or ""),
+            "cwd": str(verify_dir) if verify_dir is not None else verify_cwd,
+            "state": "failed",
+            "exit_code": None,
+            "stdout_tail": "",
+            "stderr_tail": f"verify failed to run: {exc}",
+            "elapsed_seconds": 0.0,
+            "error_highlights": None,
+        }
+
+
 def add_edit_tools(mcp, projects):
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     def read_lines(path: str, start_line: Annotated[int, Field(ge=1)] = 1,
@@ -660,23 +699,51 @@ def add_edit_tools(mcp, projects):
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def patch_project_files(
         files: Annotated[list[PatchFile], Field(min_length=1, max_length=8), AfterValidator(_limit_batch_edits)],
-        dry_run: bool = False, project: str | None = None, worktree: str | None = None,
+        dry_run: bool = False,
+        project: str | None = None,
+        worktree: str | None = None,
+        verify: Annotated[str | None, Field(min_length=1, max_length=16000)] = None,
+        verify_cwd: str = ".",
+        verify_timeout_seconds: Annotated[float, Field(gt=0, le=45)] = 45,
     ) -> dict[str, Any]:
         """Patch 1–8 local UTF-8 files (8 MiB/file, 1–12 edits/file, 36 edits total).
         Use expected_sha256 and exact old_text. dry_run previews only.
+        Optionally pass verify='<command>' to run a fast check immediately after writing in the same turn (waits up to 45s; longer runs stay in background and return job_id for command_status; cancelling verify does not roll back already-written files).
         Report all invalid files without writing; attempt rollback on publish failure.
         批量补丁：1–8 个本机 UTF-8 文件，每个最多 8 MiB、1–12 处修改，合计最多 36 处。
-        校验失败汇总报错、不写盘；替换中途失败尽力回滚。"""
-        return await asyncio.to_thread(_patch_batch, projects, files, dry_run, project, worktree)
+        校验失败汇总报错、不写盘；替换中途失败尽力回滚；可选 verify 在落盘后同轮次直接验证（最多同步等 45s，超时转后台返回 job_id）。"""
+        result = await asyncio.to_thread(_patch_batch, projects, files, dry_run, project, worktree)
+        if verify:
+            if dry_run:
+                result["verify"] = {"skipped": True, "reason": "dry_run"}
+            elif result.get("written"):
+                result["verify"] = await _run_verify(
+                    mcp, projects, project, worktree, verify, verify_cwd, verify_timeout_seconds
+                )
+        return result
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def write_project_files(
         files: Annotated[list[WriteFile], Field(min_length=1, max_length=6), AfterValidator(_limit_batch_bytes)],
-        project: str | None = None, worktree: str | None = None,
+        project: str | None = None,
+        worktree: str | None = None,
+        verify: Annotated[str | None, Field(min_length=1, max_length=16000)] = None,
+        verify_cwd: str = ".",
+        verify_timeout_seconds: Annotated[float, Field(gt=0, le=45)] = 45,
     ) -> dict[str, Any]:
         """Write 1–6 local UTF-8 files (96 KiB/file, 256 KiB total).
         Batch validation failure writes nothing. Existing files require overwrite=true.
+        Optionally pass verify='<command>' to run a fast check when all files succeed (waits up to 45s; longer runs stay in background and return job_id for command_status; cancelling verify does not roll back already-written files).
         Returns per-file results; a file failure does not roll back successful writes.
         批量写入 1–6 个本机 UTF-8 文件，单个最多 96 KiB，合计最多 256 KiB。
-        整批校验失败不写盘；单项失败不影响其余文件，不回滚成功项。"""
-        return await asyncio.to_thread(_write_batch, projects, files, project, worktree)
+        整批校验失败不写盘；单项失败不影响其余文件，不回滚成功项；可选 verify 在全部成功时同轮次直接验证（最多同步等 45s，超时转后台返回 job_id）。"""
+        result = await asyncio.to_thread(_write_batch, projects, files, project, worktree)
+        if verify:
+            all_ok = all(isinstance(item, dict) and item.get("ok") for item in result.get("results", []))
+            if not all_ok:
+                result["verify"] = {"skipped": True, "reason": "write_failed"}
+            else:
+                result["verify"] = await _run_verify(
+                    mcp, projects, project, worktree, verify, verify_cwd, verify_timeout_seconds
+                )
+        return result

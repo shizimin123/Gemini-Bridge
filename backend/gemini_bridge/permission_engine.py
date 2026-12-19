@@ -130,7 +130,13 @@ class ProtectedMCP(FastMCP):
             permissions = getattr(self, "permissions", None)
             directory = permissions.store.directory if permissions is not None else None
             raise PermissionError(t("permission.authentication_required", directory=directory))
-        if name == "run_command" and (cancellation := getattr(self, "command_cancellation", None)):
+        has_verify = (
+            name in ("patch_project_files", "write_project_files")
+            and isinstance(arguments, dict)
+            and bool(arguments.get("verify"))
+            and not arguments.get("dry_run")
+        )
+        if (name in ("run_command", "run_commands") or has_verify) and (cancellation := getattr(self, "command_cancellation", None)):
             request_id = self._mcp_server.request_context.request_id
             return await cancellation.track(
                 subject, request_id, lambda: self.permissions.call(subject, name, arguments)
@@ -496,10 +502,18 @@ class Permissions:
                 if interrupted := self.owner_interruption(db, cid, tool, scope, session):
                     return interrupted
                 snap_payload = {"signature": signature, "permissions": scope.permissions}
+                if scope.verify_cwd:
+                    snap_payload["verifyCwd"] = scope.verify_cwd
                 if session:
                     snap_payload["session"] = {"token": session["token"], "revision": session["revision"]}
                     if name == "run_command":
                         snap_payload["replyNotice"] = approval_notice(a["command"], lang=lang)
+                    elif name == "run_commands" or (
+                        name in ("patch_project_files", "write_project_files")
+                        and a.get("verify")
+                        and not a.get("dry_run")
+                    ):
+                        snap_payload["replyNotice"] = t("approval.reply_env", lang=lang)
                 aid = self.store.enqueue(
                     db,
                     self.instance,
@@ -568,15 +582,30 @@ class Permissions:
             self.store.event(db, None, cid, scope.project, name, state, summary, log)
         return result
 
-    @staticmethod
-    def describe(result):
-        data = result.structuredContent or {}
+    @classmethod
+    def describe(cls, result):
+        data = result.structuredContent
+        if not isinstance(data, dict):
+            content = getattr(result, "content", None) or []
+            data = cls._parse_json_dict(content[0]) if len(content) == 1 else None
+        data = data or {}
         if data.get("interrupted_by_owner"):
             return "interrupted", None
         # Log task output on explicit status reads. Never persist bearer download URLs in the activity feed.
         state = data.get("state")
         if result.isError:
             status = "failed"
+        elif isinstance(data.get("summary"), dict) and "running" in data["summary"] and "failed" in data["summary"]:
+            summary = data["summary"]
+            if summary.get("running", 0) > 0:
+                status = "running"
+            elif summary.get("failed", 0) > 0 or summary.get("not_run", 0) > 0:
+                status = "failed"
+            else:
+                status = "succeeded"
+        elif isinstance(data.get("verify"), dict) and data["verify"].get("state") in ("running", "failed", "cancelled", "timed_out", "interrupted"):
+            vstate = data["verify"]["state"]
+            status = "running" if vstate == "running" else "failed"
         elif state in ("running", "pending", "failed", "cancelled", "timed_out", "interrupted"):
             status = state
         else:
@@ -592,6 +621,16 @@ class Permissions:
             or data.get("stdout")
             or data.get("stdout_tail")
         )
+        if not log and isinstance(data.get("verify"), dict):
+            vdata = data["verify"]
+            vstate = vdata.get("state") or ("skipped" if vdata.get("skipped") else "unknown")
+            vtail = vdata.get("stderr_tail") or vdata.get("stdout_tail") or ""
+            wrote = bool(data.get("written")) or (
+                isinstance(data.get("results"), list)
+                and any(isinstance(r, dict) and r.get("ok") for r in data["results"])
+            )
+            prefix = f"[files written; verify={vstate}] " if wrote else f"[verify={vstate}] "
+            log = (prefix + vtail).strip() if vtail else prefix.strip()
         if not log:
             log = data.get("result") if isinstance(data.get("result"), str) else None
         return status, log[-1600:] if isinstance(log, str) else None
@@ -630,10 +669,23 @@ class Permissions:
                 if cwd:
                     return f"{compact_cmd} · {cwd}"[:2000]
                 return compact_cmd[:2000]
+        if name == "run_commands":
+            cmds = (args or {}).get("commands") or []
+            preview = "; ".join(" ".join(str(c.get("command", "")).split()) for c in cmds[:3] if isinstance(c, dict))
+            if len(preview) > 500:
+                preview = preview[:497] + "…"
+            return f"{len(cmds)} cmds: {preview}"[:2000] if preview else f"{len(cmds)} cmds"
         return scope.summary(lang=lang)
 
     @staticmethod
     def _call_summary(name, args, scope):
+        if name == "run_commands":
+            cmds = (args or {}).get("commands") or []
+            first = ""
+            if cmds and isinstance(cmds[0], dict):
+                first = " ".join(str(cmds[0].get("command", "")).split())
+            suffix = f": {first[:72]}" if first else ""
+            return f"{len(cmds)} cmds{suffix}"[:96]
         if name == "run_command":
             cmd = str((args or {}).get("command") or "").strip().splitlines()
             if cmd:
@@ -742,7 +794,11 @@ class Permissions:
             plugin_tool and plugin_tool.protects_publish
         )
         publish_token = before_publish.set(validate_publish if publishes else None)
-        binding = reply_session.set(session["token"] if name == "run_command" and session else None)
+        uses_reply = session and (
+            name in ("run_command", "run_commands")
+            or (name in ("patch_project_files", "write_project_files") and bool(args.get("verify")) and not args.get("dry_run"))
+        )
+        binding = reply_session.set(session["token"] if uses_reply else None)
         try:
             raw = await tool.run(args)
         finally:

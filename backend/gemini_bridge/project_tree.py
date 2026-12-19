@@ -18,6 +18,7 @@ from typing import Annotated, Literal
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, model_validator
 from pathspec import GitIgnoreSpec
+from .git_tools import execute_git_read_sync, parse_git_read_query
 from .project_registry import git
 from .platform_files import pin_parents, open_read, validate_windows_path
 
@@ -168,7 +169,7 @@ REGEX_SEARCH_TIMEOUT = 5.0
 TEXT_RG_TIMEOUT = 15.0
 BATCH_QUERY_TIMEOUT = 20.0
 BATCH_TOTAL_TIMEOUT = 28.0
-BATCH_CONCURRENCY = 2
+BATCH_CONCURRENCY = 4
 BATCH_RG_THREADS = 4
 BATCH_SINGLE_RG_THREADS = min(8, os.cpu_count() or 8)
 MAX_REGEX_LINE_CHARS = 32_768
@@ -1399,7 +1400,8 @@ _ORIG_SEARCH = search
 
 class SearchQuery(BaseModel, extra="forbid"):
     query: Annotated[str, Field(min_length=1, max_length=512)]
-    mode: Literal["name", "text"] = "text"
+    mode: Literal["name", "text", "git"] = "text"
+    args: Annotated[list[Annotated[str, Field(max_length=512)]], Field(max_length=32)] = Field(default_factory=list)
     under: str = "."
     glob: str = "*"
     case_sensitive: bool = False
@@ -1436,11 +1438,11 @@ def add_search(mcp, projects):
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def batch_search(
-        queries: Annotated[list[SearchQuery], Field(min_length=1, max_length=8)],
+        queries: Annotated[list[SearchQuery], Field(min_length=1, max_length=12)],
         project: str | None = None,
         worktree: str | None = None,
     ) -> dict:
-        """Run 1–8 file or code searches concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索，优先用于同时查多个关键词、符号或文件名，显著减少工具往返). Each query supports mode='text'|'name', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–20), and limit. In multi-repo workspaces, prefer under='<subrepo>' or a specific glob over whole-workspace scans. Returns per-query matches without failing the whole batch on one invalid pattern."""
+        """Run 1–12 file, code, or read-only Git queries concurrently in one call (在一次调用中并行执行多个本机文件/代码搜索或只读 Git 查询，优先用于同时查多个关键词、符号、文件名或 Git status/diff/log，显著减少工具往返). Each query supports mode='text'|'name'|'git', under (directory or single file), glob, regex, case_sensitive, group_by_file, context_lines (0–20), args (for mode='git'), and limit. In multi-repo workspaces, prefer under='<subrepo>' or a specific glob over whole-workspace scans. Returns per-query results for text/name searches without failing the whole batch on one invalid pattern; an invalid or disallowed mode='git' query fails the batch before running to enforce Git read-only permissions."""
         _, _, checkout = projects.select(project, worktree)
         batch_deadline = time.monotonic() + BATCH_TOTAL_TIMEOUT
         sem = asyncio.Semaphore(BATCH_CONCURRENCY)
@@ -1459,6 +1461,32 @@ def add_search(mcp, projects):
                     }
                     return
                 try:
+                    if item.mode == "git":
+                        git_action, git_args = parse_git_read_query(item.query, item.args)
+                        repo_dir = checked_path(projects, checkout, item.under)
+                        res = await asyncio.to_thread(
+                            execute_git_read_sync,
+                            repo_dir,
+                            git_action,
+                            git_args,
+                            projects.protected,
+                            timeout_seconds=min(BATCH_QUERY_TIMEOUT, remaining),
+                            max_output_chars=8000,
+                            ceiling_dir=checkout.parent if checkout.parent != checkout else None,
+                        )
+                        results[idx] = {
+                            "ok": True,
+                            "query": item.query,
+                            "mode": "git",
+                            "under": item.under,
+                            "action": git_action,
+                            "command": res["command"],
+                            "exit_code": res["exit_code"],
+                            "timed_out": res["timed_out"],
+                            "stdout": res["stdout"],
+                            "stderr": res["stderr"],
+                        }
+                        return
                     res = await asyncio.to_thread(
                         search,
                         projects,

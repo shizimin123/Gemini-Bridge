@@ -5102,4 +5102,117 @@ function makeDoc(...cards) {
   globalThis.sessionStorage = prevSs;
 }
 
-console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + session_ticket_persist_retry_and_auto_promote)");
+// ============================================================================
+// 23. 带 verify 的批量编辑审批卡片同时展示目标文件列表与校验命令，纯 run_commands 只展示命令块
+// ============================================================================
+{
+  const prevDoc = globalThis.document;
+  const doc = makeDoc();
+  globalThis.document = doc;
+  const verifyApprovals = [
+    {
+      id: "apr-patch-verify",
+      connectionId: "conn-1",
+      source: "Gemini",
+      action: "patch_project_files",
+      projectId: "demo",
+      targets: ["/w/demo/a.py", "/w/demo/b.py"],
+      command: "pytest -q",
+      cwd: "/w/demo",
+      impact: "批量修改 2 个文件并运行校验：pytest -q",
+      status: "pending",
+      createdAt: "2026-12-19T00:00:00Z",
+      expiresAt: "2099-01-01T00:00:00Z",
+      allowOptions: [],
+    },
+    {
+      id: "apr-run-cmds",
+      connectionId: "conn-1",
+      source: "Gemini",
+      action: "run_commands",
+      projectId: "demo",
+      targets: ["/w/demo"],
+      command: "1. pytest -q\n2. node check.mjs",
+      cwd: "/w/demo",
+      impact: "并发运行 2 条命令",
+      status: "pending",
+      createdAt: "2026-12-19T00:00:00Z",
+      expiresAt: "2099-01-01T00:00:00Z",
+      allowOptions: [],
+    },
+  ];
+  const mockDash = {
+    service: { state: "ready", version: "0.2.3", port: 47645, origin: "https://example.trycloudflare.com" },
+    projects: [{ id: "demo", path: "/w/demo", tasks: [], isDefault: true }],
+    registry: "ready",
+    enforcement: "active",
+    mode: "local",
+    capabilities: { command: true },
+    connections: [{ id: "conn-1", label: "Gemini" }],
+    chatSessions: [],
+    policies: [],
+    ownerNotes: [],
+    pendingCount: 2,
+    activeCalls: [],
+    lastToolCall: null,
+  };
+  let ov = null;
+  try {
+    // 23A. 侧边栏/桌面伴侣 renderApprovalsPanel
+    const container = doc.createElement("div");
+    renderApprovalsPanel(
+      container,
+      { dashboard: mockDash, approvals: verifyApprovals, decidingIds: new Set() },
+      { onDecideApproval: () => {} }
+    );
+    const cards = container.querySelectorAll(".approval-card");
+    assert.equal(cards.length, 2);
+    assert.ok(cards[0].querySelector(".target-list"), "带 verify 的批量编辑审批卡必须显示目标文件列表");
+    assert.ok(cards[0].textContent.includes("/w/demo/a.py"), "审批卡应包含第一个目标文件");
+    assert.ok(cards[0].querySelector(".cmd-code-box"), "带 verify 的批量编辑审批卡必须同时显示校验命令块");
+    assert.ok(cards[0].textContent.includes("pytest -q"), "审批卡应展示 verify 命令");
+    assert.equal(cards[1].querySelector(".target-list"), null, "纯 run_commands 审批卡不应重复展示 target-list");
+    assert.ok(cards[1].querySelector(".cmd-code-box"), "纯 run_commands 审批卡应展示命令块");
+
+    // 23B. 灵动岛 mountGeminiBridgeOverlay（灵动岛一次只展示队首审批卡，分别验证两类卡片）
+    doc.body.append(new MockElement("div", { class: "text-input-field" }));
+    ov = mountGeminiBridgeOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        getDashboard: async () => mockDash,
+        listApprovals: async () => ({ items: [verifyApprovals[0]] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    let topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
+    let ovCards = topShadow.querySelectorAll(".gb-approval");
+    assert.equal(ovCards.length, 1);
+    assert.ok(ovCards[0].querySelector(".gb-cmd-path"), "灵动岛带 verify 的批量编辑卡必须显示目标文件路径");
+    assert.ok(ovCards[0].textContent.includes("/w/demo/a.py"), "灵动岛审批卡应显示目标文件");
+    assert.ok(ovCards[0].querySelector(".gb-cmd-code"), "灵动岛带 verify 的批量编辑卡必须同时显示验证命令");
+    ov.destroy();
+
+    ov = mountGeminiBridgeOverlay({
+      shadowMode: "open",
+      transport: {
+        mode: "extension",
+        getDashboard: async () => mockDash,
+        listApprovals: async () => ({ items: [verifyApprovals[1]] }),
+        listActivity: async () => ({ items: [], nextCursor: null }),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    topShadow = doc.querySelector('[data-gemini-bridge-host="top"]')._shadow;
+    ovCards = topShadow.querySelectorAll(".gb-approval");
+    assert.equal(ovCards.length, 1);
+    assert.equal(ovCards[0].querySelector(".gb-cmd-path"), null, "灵动岛纯 run_commands 审批卡不应额外渲染 gb-cmd-path");
+    assert.ok(ovCards[0].querySelector(".gb-cmd-code"), "灵动岛纯 run_commands 审批卡应显示命令块");
+  } finally {
+    ov?.destroy();
+    globalThis.document = prevDoc;
+  }
+}
+
+console.log("[test_frontend] ALL PASSED (consent flat/nested/hijacked/gem-banner + strict policy summary + manifests + live overlay glow + command split button + stopCall + approvalId binding + compact home island + bidirectional shuttle & reload handoff + workspaceAdd/remove 0/1/many & overview & legacy fallback + connector one-click activation + auto-consent always-allow & path reveal + owner_notes + session_modes + session_projects + repo_update + activation_persistence + approved_status_meta + i18n_parity + file_cards_v1 + issue22_mention_filter + auto_all_skip_decouple + audit_p0_p1_p2_regressions + pair_connected_apps_guide + connector_readd_mcp_guide + context_invalidated_reload_prompt + session_ticket_persist_retry_and_auto_promote + verify_approval_targets_and_command)");

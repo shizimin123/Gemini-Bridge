@@ -58,6 +58,27 @@ def _is_sqlite_busy(exc: sqlite3.OperationalError) -> bool:
     return "locked" in msg or "busy" in msg
 
 
+def _batch_command_prefix(args: dict) -> str | None:
+    commands = args.get("commands") if isinstance(args, dict) else None
+    if not isinstance(commands, list) or not commands:
+        return None
+    prefixes = [command_prefix(item["command"]) for item in commands if isinstance(item, dict) and isinstance(item.get("command"), str)]
+    if len(prefixes) != len(commands) or any(p is None for p in prefixes):
+        return None
+    unique = set(prefixes)
+    return next(iter(unique)) if len(unique) == 1 else None
+
+
+def _command_already_allowed(policy: dict, command_text: str) -> bool:
+    cmd_mode = policy.get("command", "ask")
+    if cmd_mode == "allow":
+        return True
+    if cmd_mode == "ask" and command_text:
+        prefix = command_prefix(command_text)
+        return prefix is not None and prefix in policy.get("commandAllowPrefixes", [])
+    return False
+
+
 def _ensure_wal_mode(path, *, retries: int = 25) -> None:
     """Switch SQLite DB to WAL mode safely under concurrent initialization."""
     for attempt in range(retries):
@@ -755,6 +776,21 @@ class Store(NoteRouting):
                     options = command_allow_options(
                         command_prefix(args["command"]), policy.get("commandAllowPrefixes", []), lang=lang,
                     )
+                elif action == "run_commands":
+                    _, policy = self.policy(db, cid, project)
+                    options = command_allow_options(
+                        _batch_command_prefix(args), policy.get("commandAllowPrefixes", []), lang=lang,
+                    )
+                elif action in ("patch_project_files", "write_project_files") and "command" in signature["permissions"]:
+                    _, policy = self.policy(db, cid, project)
+                    if _command_already_allowed(policy, args.get("verify") or ""):
+                        options = [{
+                            "decision": "allow_all",
+                            "label": t("approval.allow_all.label", lang=lang),
+                            "hint": t("approval.allow_all_write_only.hint", lang=lang),
+                        }]
+                    else:
+                        options = []
                 else:
                     options = [{
                         "decision": "allow_all",
@@ -818,6 +854,34 @@ class Store(NoteRouting):
             item.update(command=command, cwd=item["targets"][0], risk="normal" if command_prefix(command) else "high")
             if row["reply_notice"]:
                 item["impact"] += " · " + row["reply_notice"]
+        elif row["action"] == "run_commands" and row["args"]:
+            cmds = json.loads(row["args"]).get("commands") or []
+            show_cwds = len(item["targets"]) > 1 or any(
+                isinstance(c, dict) and str(c.get("cwd") or ".").strip() not in ("", ".") for c in cmds
+            )
+            lines = []
+            for idx, c in enumerate(cmds):
+                if isinstance(c, dict) and c.get("command"):
+                    cwd_tag = f"[{c.get('cwd') or '.'}] " if show_cwds else ""
+                    lines.append(f"{idx + 1}. {cwd_tag}{c['command']}")
+                else:
+                    lines.append(f"{idx + 1}.")
+            all_safe = bool(cmds) and all(isinstance(c, dict) and command_prefix(c.get("command", "")) for c in cmds)
+            item.update(command="\n".join(lines), cwd=item["targets"][0] if item["targets"] else ".", risk="normal" if all_safe else "high")
+            if row["reply_notice"]:
+                item["impact"] += " · " + row["reply_notice"]
+        elif row["action"] in ("patch_project_files", "write_project_files") and row["args"]:
+            parsed = json.loads(row["args"])
+            verify_cmd = parsed.get("verify")
+            if verify_cmd and not parsed.get("dry_run"):
+                item["command"] = verify_cmd
+                resolved_cwd = row["verify_cwd"] if "verify_cwd" in row.keys() and row["verify_cwd"] else parsed.get("verify_cwd")
+                if resolved_cwd:
+                    item["cwd"] = resolved_cwd
+                if command_prefix(verify_cmd) is None:
+                    item["risk"] = "high"
+                if row["reply_notice"]:
+                    item["impact"] += " · " + row["reply_notice"]
         return item
 
     def decide(self, aid, decision, cid=None, *, instance=None, session=None):
@@ -833,7 +897,8 @@ class Store(NoteRouting):
         with self.tx() as db:
             self.expire(db)
             query = """SELECT a.*,json_extract(a.snapshot,'$.replyNotice') AS reply_notice,
-                              json_extract(a.snapshot,'$.displayImpact') AS display_impact,c.label
+                              json_extract(a.snapshot,'$.displayImpact') AS display_impact,
+                              json_extract(a.snapshot,'$.verifyCwd') AS verify_cwd,c.label
                        FROM approvals a JOIN connections c ON c.id=a.cid WHERE a.id=?"""
             row = db.execute(query, (aid,)).fetchone()
             if not row or (cid is not None and not self.approval_accessible(db, row, cid, session=session)) or (
@@ -878,8 +943,8 @@ class Store(NoteRouting):
             raise Problem("invalid_decision", self._text("approval.only_once"))
 
         changed = []
-        if row["action"] == "run_command":
-            command = json.loads(row["args"])["command"]
+        if row["action"] in ("run_command", "run_commands"):
+            parsed_args = json.loads(row["args"])
             policy = {
                 **dict.fromkeys(KEYS, "deny"), "connectionId": cid, "tasks": {},
                 "plugins": {}, "command": "ask", "commandAllowPrefixes": [], **policy,
@@ -887,7 +952,7 @@ class Store(NoteRouting):
             if policy["command"] != "ask":
                 raise Problem("revision_conflict", self._text("approval.command_permission_changed"))
             if decision == "allow_similar":
-                prefix = command_prefix(command)
+                prefix = command_prefix(parsed_args["command"]) if row["action"] == "run_command" else _batch_command_prefix(parsed_args)
                 prefixes = policy["commandAllowPrefixes"]
                 if prefix is None or prefix in prefixes or len(prefixes) >= 64:
                     raise Problem("invalid_decision", self._text("approval.command_prefix_ineligible"))
@@ -900,6 +965,14 @@ class Store(NoteRouting):
             raise Problem("invalid_decision", self._text("approval.simple_commands_only"))
         else:
             for permission in dict.fromkeys(snapshot["permissions"]):
+                if permission == "command":
+                    if (
+                        row["action"] in ("patch_project_files", "write_project_files")
+                        and row["args"]
+                        and _command_already_allowed(policy, json.loads(row["args"]).get("verify") or "")
+                    ):
+                        continue
+                    raise Problem("invalid_decision", self._text("approval.only_once"))
                 if permission.startswith("task:"):
                     modes, key = policy["tasks"], permission[5:]
                 elif permission.startswith("plugin:"):
@@ -1070,8 +1143,18 @@ class Store(NoteRouting):
                 SELECT rowid AS seq,id,cid,project,action,targets,diff,impact,created,expires,status,
                        json_extract(snapshot,'$.replyNotice') AS reply_notice,
                        json_extract(snapshot,'$.displayImpact') AS display_impact,
+                       json_extract(snapshot,'$.verifyCwd') AS verify_cwd,
                        json_extract(snapshot,'$.allowOptions') AS allow_options,
-                       CASE WHEN action='run_command' THEN args END AS args FROM approvals
+                       CASE
+                         WHEN action IN ('run_command','run_commands') THEN args
+                         WHEN action IN ('patch_project_files','write_project_files')
+                              AND json_extract(args,'$.verify') IS NOT NULL
+                           THEN json_object(
+                             'verify', json_extract(args,'$.verify'),
+                             'verify_cwd', json_extract(args,'$.verify_cwd'),
+                             'dry_run', json_extract(args,'$.dry_run')
+                           )
+                       END AS args FROM approvals
                 ORDER BY (status IN ('pending','approved','running')) DESC,created DESC LIMIT 80)
                 SELECT r.*,c.label FROM recent r JOIN connections c ON c.id=r.cid
                 WHERE r.seq<? ORDER BY r.seq DESC""",

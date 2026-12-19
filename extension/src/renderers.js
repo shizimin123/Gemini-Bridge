@@ -196,7 +196,9 @@ const CORE_ACTION_LABELS = {
   task_status: "查看任务日志与状态",
   cancel_task: "取消运行中的任务",
   run_command: "运行命令行",
+  run_commands: "批量并行运行命令",
   command_status: "查看命令日志与状态",
+  commands_status: "批量查看命令日志与状态",
   stop_command: "停止运行中的命令",
   shutdown_pc: "关机（影响整台电脑）",
   suspend_pc: "待机 / 睡眠（影响整台电脑）",
@@ -637,7 +639,17 @@ export function renderApprovalsPanel(container, state, handlers) {
       bodyTarget.append(el("p", { class: "approval-impact", text: item.impact }));
     }
 
-    if (typeof item.command === "string" && item.command.trim()) {
+    const hasCommand = typeof item.command === "string" && item.command.trim();
+    const hasTargets = Array.isArray(item.targets) && item.targets.length > 0;
+    const isCommandAction = item.action === "run_command" || item.action === "run_commands";
+    if ((!hasCommand || !isCommandAction) && hasTargets) {
+      const ul = el("ul", { class: "target-list", "aria-label": t("approvals.targetsAria") });
+      for (const target of item.targets) {
+        ul.append(el("li", { text: target }));
+      }
+      bodyTarget.append(ul);
+    }
+    if (hasCommand) {
       const cmdBox = el("div", { class: "cmd-code-box" }, [
         el("div", { class: "cmd-code-line" }, [
           el("span", { class: "cmd-code-prompt", text: "$", "aria-hidden": "true" }),
@@ -646,12 +658,6 @@ export function renderApprovalsPanel(container, state, handlers) {
         item.cwd ? el("div", { class: "cmd-code-cwd", text: t("approvals.cwdMeta", { cwd: item.cwd }) }) : null,
       ]);
       bodyTarget.append(cmdBox);
-    } else if (Array.isArray(item.targets) && item.targets.length > 0) {
-      const ul = el("ul", { class: "target-list", "aria-label": t("approvals.targetsAria") });
-      for (const t of item.targets) {
-        ul.append(el("li", { text: t }));
-      }
-      bodyTarget.append(ul);
     }
 
     if (item.diff) {

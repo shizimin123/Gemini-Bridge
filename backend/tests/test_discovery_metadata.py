@@ -81,6 +81,8 @@ class DiscoveryMetadataTests(unittest.TestCase):
                 "git_read": ("查看本机 Git 仓库", "local repository"),
                 "git_exec": ("对本机 Git 仓库执行", "local repository"),
                 "run_command": ("在本机项目目录运行终端命令", "local project directory"),
+                "run_commands": ("并发运行多条本机独立命令", "concurrently"),
+                "commands_status": ("批量查询并等待多个后台命令", "multiple background command jobs"),
                 "run_task": ("运行本机项目预设任务", "local project task"),
             }
             for name, phrases in expected_keywords.items():

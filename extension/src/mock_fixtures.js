@@ -688,6 +688,7 @@ export class MockWorkbenchBackend {
           delete_file: ["delete"],
           git_exec: ["push"],
           run_command: ["command"],
+          run_commands: ["command"],
           shutdown_pc: ["power"],
           suspend_pc: ["power"],
         };
@@ -697,7 +698,7 @@ export class MockWorkbenchBackend {
           (p) => p.projectId === item.projectId && p.policy.connectionId === item.connectionId
         );
         if (entry) {
-          if (decision === "allow_similar" && item.action === "run_command") {
+          if (decision === "allow_similar" && (item.action === "run_command" || item.action === "run_commands")) {
             const opt = (item.allowOptions ?? []).find((o) => o.decision === "allow_similar");
             const prefix = opt?.prefix || String(item.command || "").trim().split(/\s+/)[0];
             if (prefix) {

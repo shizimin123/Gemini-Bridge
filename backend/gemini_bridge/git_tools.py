@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Annotated, Literal
@@ -166,8 +167,13 @@ def _run_git_sync(
     cmd_args: list[str],
     timeout_seconds: float,
     output_limit: int,
+    *,
+    ceiling_dir: Path | None = None,
 ) -> dict:
     command = [git_bin, "-C", str(repo_dir), *cmd_args]
+    env = _build_git_env()
+    if ceiling_dir is not None and ceiling_dir != repo_dir:
+        env["GIT_CEILING_DIRECTORIES"] = str(ceiling_dir)
     try:
         extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         proc = subprocess.run(
@@ -178,7 +184,7 @@ def _run_git_sync(
             encoding="utf-8",
             errors="replace",
             timeout=timeout_seconds,
-            env=_build_git_env(),
+            env=env,
             **extra,
         )
         return {
@@ -200,6 +206,67 @@ def _run_git_sync(
             "stdout": _truncate(out, output_limit),
             "stderr": _truncate(err, output_limit),
         }
+
+
+def parse_git_read_query(query: str, args: list[str] | None = None) -> tuple[str, list[str]]:
+    """Parse a read-only Git query into (action, args) without passing through a shell."""
+    text = (query or "").strip()
+    if not text:
+        raise ValueError("Git query must not be empty.")
+    if args:
+        tokens = text.split()
+        if tokens and tokens[0] == "git":
+            tokens = tokens[1:]
+        if len(tokens) != 1:
+            raise ValueError("Pass only the git subcommand in 'query' when 'args' is also provided.")
+        action = tokens[0]
+        extra = [str(item) for item in args]
+    else:
+        try:
+            tokens = shlex.split(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid git query syntax: {exc}") from exc
+        if tokens and tokens[0] == "git":
+            tokens = tokens[1:]
+        if not tokens:
+            raise ValueError("Git query must specify a read-only subcommand.")
+        action, extra = tokens[0], tokens[1:]
+    if action not in _READ_SUBCOMMANDS:
+        allowed = ", ".join(sorted(_READ_SUBCOMMANDS))
+        raise ValueError(f"Unsupported read-only git action {action!r}. Allowed: {allowed}")
+    return action, extra
+
+
+def execute_git_read_sync(
+    repo_dir: Path,
+    action: str,
+    args: list[str],
+    blocked: tuple[Path, ...],
+    *,
+    timeout_seconds: float = 15.0,
+    max_output_chars: int = 16000,
+    ceiling_dir: Path | None = None,
+) -> dict:
+    """Execute a validated read-only Git inspection command."""
+    if not repo_dir.is_dir():
+        raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
+    if action not in _READ_SUBCOMMANDS:
+        raise ValueError(f"Unsupported read-only git action: {action!r}")
+    _validate_args(args, blocked, subcommand=action)
+    base_args = list(_READ_SUBCOMMANDS[action])
+    # Ignore redundant read-only listing flags (e.g. branches -a) while rejecting anything else.
+    if action in _REDUNDANT_LIST_ARGS:
+        allowed_redundant = _REDUNDANT_LIST_ARGS[action]
+        if any(arg not in allowed_redundant for arg in args):
+            raise ValueError(f"Action {action!r} does not accept extra args.")
+        effective_args = []
+    else:
+        effective_args = args
+    git_bin = require_git()
+    return _run_git_sync(
+        git_bin, repo_dir, [*base_args, *effective_args], timeout_seconds, max_output_chars,
+        ceiling_dir=ceiling_dir,
+    )
 
 
 def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
@@ -231,21 +298,14 @@ def add_git_tools(mcp, root: Path, bridge_dir: Path, projects) -> None:
     ) -> dict:
         """Run read-only Git inspection commands on a local repository (查看本机 Git 仓库状态、提交日志、diff、分支、blame 等: status, log, diff, show, branches, remotes, etc.). Relative repo_path starts in the default project checkout."""
         repo_dir = projects.file_path(repo_path)
-        if not repo_dir.is_dir():
-            raise FileNotFoundError(f"Repository directory does not exist: {repo_dir}")
-        _validate_args(args, blocked, subcommand=action)
-        base_args = list(_READ_SUBCOMMANDS[action])
-        # Ignore redundant read-only listing flags (e.g. branches -a) while rejecting anything else.
-        if action in _REDUNDANT_LIST_ARGS:
-            allowed_redundant = _REDUNDANT_LIST_ARGS[action]
-            if any(arg not in allowed_redundant for arg in args):
-                raise ValueError(f"Action {action!r} does not accept extra args.")
-            effective_args = []
-        else:
-            effective_args = args
-        git_bin = require_git()
         return await asyncio.to_thread(
-            _run_git_sync, git_bin, repo_dir, [*base_args, *effective_args], timeout_seconds, max_output_chars
+            execute_git_read_sync,
+            repo_dir,
+            action,
+            args,
+            blocked,
+            timeout_seconds=timeout_seconds,
+            max_output_chars=max_output_chars,
         )
 
     @mcp.tool(annotations=mutating)

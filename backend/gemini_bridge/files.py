@@ -251,8 +251,8 @@ def add_file_tools(
             result["filesystem_root"] = result["checkout"]
         if mcp._tool_manager.get_tool("run_command"):
             result["tools"] += (
-                " Use run_command for owner-approved local commands, command_status for output and status,"
-                " and stop_command to stop a job."
+                " Use run_command for single local commands, run_commands to run 2+ independent checks/builds concurrently,"
+                " command_status/commands_status for output and status, and stop_command to stop a job."
             )
         if mcp._tool_manager.get_tool("web_screenshot"):
             result["tools"] += (

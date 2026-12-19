@@ -634,6 +634,7 @@ class SearchAndOutlineTests(unittest.TestCase):
                 headers={"Accept": "application/json, text/event-stream", "Authorization": f"Bearer {tok.access_token}"},
             ) as client:
                 with (
+                    patch.object(project_tree, "BATCH_CONCURRENCY", 2),
                     patch.object(project_tree, "BATCH_TOTAL_TIMEOUT", 0.7),
                     patch("gemini_bridge.project_tree.search", side_effect=_slow_search),
                 ):

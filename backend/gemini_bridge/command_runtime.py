@@ -12,7 +12,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 import uuid
 
 import anyio
@@ -24,8 +24,8 @@ from .command_policy import command_prefix
 from .permission_scope import Scope
 from .project_tree import _compile_search_pattern
 
-ACTIONS = {"run_command", "command_status", "stop_command"}
-MAX_ACTIVE = 6
+ACTIONS = {"run_command", "run_commands", "command_status", "commands_status", "stop_command"}
+MAX_ACTIVE = 8
 MAX_HISTORY = 32
 LOG_LIMIT = 256_000
 WINDOWS_TERMINATE_TIMEOUT = 3.0
@@ -163,6 +163,12 @@ def _format_spawn_error(exc: OSError) -> Exception | None:
     return None
 
 
+class CommandSpec(BaseModel, extra="forbid"):
+    command: Annotated[str, Field(min_length=1, max_length=16000)]
+    cwd: str = "."
+    name: Annotated[str | None, Field(max_length=64)] = None
+
+
 class CommandResult(BaseModel):
     job_id: str
     project: str
@@ -279,7 +285,7 @@ class CommandJobs:
             raise PermissionError(f"Unknown command job for this connection.{hint}")
         return job
 
-    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None, prepare_command=None):
+    async def spawn(self, command, cwd, cid, project, prepare_command=None, *, on_spawn=None):
         active = self.starting + sum(not job.done.is_set() for job in self.jobs.values())
         if active >= MAX_ACTIVE:
             raise ValueError("Too many commands are running. Stop a job and retry.")
@@ -287,58 +293,67 @@ class CommandJobs:
         self.starting += 1
         job = None
         try:
-            try:
-                env = {key: os.environ[key] for key in (
-                    "HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
-                ) if key in os.environ}
-                reply_env = {}
-                if prepare_command:
-                    command, reply_env = prepare_command(cid, command)
-                argv = ["/bin/sh", "-c", command]
-                options = {"start_new_session": True}
-                handle = None
-                if os.name == "nt":
-                    from . import windows_jobs
-                    handle, argv = windows_jobs.powershell_job(command)
-                    options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-                    env = windows_jobs.environment()
-                env.update(reply_env)
-                # Register the spawned process even if cancellation arrives during startup.
-                with anyio.CancelScope(shield=True):
-                    try:
-                        if handle is not None and getattr(handle, "direct", False):
-                            from . import windows_jobs
-                            proc = windows_jobs.spawn_direct_process(argv, cwd=cwd, env=env, handle=handle)
-                        else:
-                            proc = await asyncio.create_subprocess_exec(
-                                *argv, cwd=cwd, env=env, **options,
-                                stdin=asyncio.subprocess.DEVNULL,
-                                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                            )
-                    except OSError as exc:
-                        if handle is not None:
-                            handle.close()
-                        formatted = _format_spawn_error(exc)
-                        if formatted is not None:
-                            raise formatted from exc
-                        raise
-                    except BaseException:
-                        if handle is not None:
-                            handle.close()
-                        raise
-                    job = Job(self._new_job_id(), cid, project, cwd, proc, windows_job=handle)
-                    self.jobs[job.id] = job
-                    watch_task = asyncio.create_task(self.watch(job))
-                    self._watch_tasks.add(watch_task)
-                    watch_task.add_done_callback(self._watch_tasks.discard)
-                    if bind_job:
-                        try:
-                            bind_job(lambda: self.stop(job, "interrupted"), lambda: job.result(1).state)
-                        except Exception:
-                            await self.stop(job)
-                            raise
-            finally:
-                self.starting -= 1
+            env = {key: os.environ[key] for key in (
+                "HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+            ) if key in os.environ}
+            reply_env = {}
+            if prepare_command:
+                command, reply_env = prepare_command(cid, command)
+            argv = ["/bin/sh", "-c", command]
+            options = {"start_new_session": True}
+            handle = None
+            if os.name == "nt":
+                from . import windows_jobs
+                handle, argv = windows_jobs.powershell_job(command)
+                options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                env = windows_jobs.environment()
+            env.update(reply_env)
+            # Register the spawned process even if cancellation arrives during startup.
+            with anyio.CancelScope(shield=True):
+                try:
+                    if handle is not None and getattr(handle, "direct", False):
+                        from . import windows_jobs
+                        proc = windows_jobs.spawn_direct_process(argv, cwd=cwd, env=env, handle=handle)
+                    else:
+                        proc = await asyncio.create_subprocess_exec(
+                            *argv, cwd=cwd, env=env, **options,
+                            stdin=asyncio.subprocess.DEVNULL,
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                        )
+                except OSError as exc:
+                    if handle is not None:
+                        handle.close()
+                    formatted = _format_spawn_error(exc)
+                    if formatted is not None:
+                        raise formatted from exc
+                    raise
+                except BaseException:
+                    if handle is not None:
+                        handle.close()
+                    raise
+                job = Job(self._new_job_id(), cid, project, cwd, proc, windows_job=handle)
+                self.jobs[job.id] = job
+                if on_spawn is not None:
+                    on_spawn(job)
+                watch_task = asyncio.create_task(self.watch(job))
+                self._watch_tasks.add(watch_task)
+                watch_task.add_done_callback(self._watch_tasks.discard)
+                return job
+        finally:
+            self.starting -= 1
+
+    async def run(self, command, cwd, cid, project, timeout, background, bind_job=None, prepare_command=None):
+        spawned: list[Job] = []
+        try:
+            job = await self.spawn(
+                command, cwd, cid, project, prepare_command=prepare_command, on_spawn=spawned.append
+            )
+            if bind_job:
+                try:
+                    bind_job(lambda: self.stop(job, "interrupted"), lambda: job.result(1).state)
+                except Exception:
+                    await self.stop(job)
+                    raise
             # 单次 HTTP 同步等待上限 45 秒，避免长命令触发云端/代理读超时假断连；超时未完保留后台运行。
             early_wait = 1.5 if os.name == "nt" else 0.8
             wait_for = min(timeout, MAX_FOREGROUND_WAIT_SECONDS) if not background else min(timeout, early_wait)
@@ -347,9 +362,9 @@ class CommandJobs:
             await anyio.lowlevel.checkpoint_if_cancelled()
             return job.result()
         except asyncio.CancelledError:
-            if job is not None:
+            if spawned:
                 with anyio.CancelScope(shield=True):
-                    await self.stop(job)
+                    await self.stop(spawned[0])
             raise
 
     async def watch(self, job):
@@ -440,12 +455,56 @@ class CommandJobs:
                                if not job.done.is_set()), return_exceptions=True)
 
 
+def _summarize_command_items(items: list[dict]) -> dict:
+    return {
+        "total": len(items),
+        "succeeded": sum(1 for item in items if item["state"] == "succeeded"),
+        "failed": sum(1 for item in items if item["state"] in ("failed", "cancelled", "timed_out", "interrupted")),
+        "running": sum(1 for item in items if item["state"] == "running"),
+        "not_run": sum(1 for item in items if item["state"] == "not_run"),
+    }
+
+
 def register_commands(ctx):
     jobs = CommandJobs()
     mcp = ctx.mcp
+    mcp.command_jobs = jobs
     mcp.command_cancellation = CommandCancellation()
 
     def resolve(resolver, cid, action, arguments):
+        if action == "commands_status":
+            job_ids = arguments["job_ids"]
+            first = jobs.lookup(job_ids[0], cid)
+            for jid in job_ids[1:]:
+                jobs.lookup(jid, cid)
+            return Scope(first.project, (), [], f"{action} {','.join(job_ids)}")
+        if action == "run_commands":
+            commands = arguments["commands"]
+            if not commands:
+                raise ValueError("Provide at least one command.")
+            project, _, checkout = resolver.projects.select(arguments["project"], arguments["worktree"])
+            targets: list[str] = []
+            prefixes: list[str | None] = []
+            for item in commands:
+                command = item["command"]
+                if not command.strip() or "\0" in command:
+                    raise ValueError("Provide non-empty shell commands without NUL characters.")
+                cwd = resolver.projects.path(checkout, item.get("cwd", "."))
+                if not cwd.is_dir() or resolver.owner(cwd) != project:
+                    raise PermissionError("Command working directory must belong to the registered project.")
+                cwd_str = str(cwd)
+                if cwd_str not in targets:
+                    targets.append(cwd_str)
+                prefixes.append(command_prefix(command))
+            return Scope(
+                project,
+                ("command",),
+                targets,
+                f"{action} · {len(commands)} commands · {targets[0]}"[:1800],
+                command_prefixes=tuple(prefixes),
+                impact_key="approval.impact.run_commands",
+                impact_args={"count": len(commands), "cwd": targets[0]},
+            )
         if action != "run_command":
             job = jobs.lookup(arguments["job_id"], cid)
             return Scope(job.project, (), [], f"{action} {job.id}")
@@ -474,6 +533,142 @@ def register_commands(ctx):
                               bind_job=getattr(ctx.mcp.permissions, "bind_job", None),
                               prepare_command=getattr(ctx.mcp.permissions, "prepare_command", None))
 
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
+    async def run_commands(
+        commands: Annotated[list[CommandSpec], Field(min_length=1, max_length=6)],
+        timeout_seconds: Annotated[float, Field(gt=0, le=1800)] = 45,
+        background: bool = False,
+        concurrency: Annotated[int, Field(ge=1, le=6)] = 4,
+        output_mode: Literal["compact", "full"] = "compact",
+        project: str | None = None,
+        worktree: str | None = None,
+    ) -> dict[str, Any]:
+        """Run 1–6 independent local shell commands concurrently in one call (在一次调用中并发运行多条本机独立命令，如单测/构建/lint，显著减少串行等待). Shares a single 45s synchronous wait cap; unfinished jobs keep running in background and return job_id for commands_status. output_mode='compact' keeps concise tails on passing commands and detailed tails + error_highlights on failures."""
+        cid, scope, _ = ctx.current_call()
+        _, _, checkout = ctx.projects.select(project, worktree)
+        prepare_command = getattr(ctx.mcp.permissions, "prepare_command", None)
+        bind_job = getattr(ctx.mcp.permissions, "bind_job", None)
+        resolved_cwds = [ctx.projects.path(checkout, item.cwd) for item in commands]
+        early_wait = 1.5 if os.name == "nt" else 0.8
+        wait_budget = min(timeout_seconds, early_wait if background else MAX_FOREGROUND_WAIT_SECONDS)
+        deadline = time.monotonic() + wait_budget
+        sem = asyncio.Semaphore(min(concurrency, len(commands)))
+        spawned_jobs: list[Job] = []
+        results: list[dict | None] = [None] * len(commands)
+        job_bound = False
+        unspawned_failures = 0
+
+        def aggregate_state() -> str:
+            if not spawned_jobs:
+                return "failed"
+            states = [j.result(1).state for j in spawned_jobs]
+            if any(s == "running" for s in states):
+                return "running"
+            if any(s == "interrupted" for s in states):
+                return "interrupted"
+            if unspawned_failures > 0 or any(s in ("failed", "cancelled", "timed_out") for s in states):
+                return "failed"
+            return "succeeded"
+
+        async def stop_all():
+            await asyncio.gather(*(jobs.stop(j, "interrupted") for j in list(spawned_jobs) if not j.done.is_set()), return_exceptions=True)
+
+        def ensure_bound():
+            nonlocal job_bound
+            if not job_bound and bind_job and spawned_jobs:
+                bind_job(stop_all, aggregate_state)
+                job_bound = True
+
+        def format_item(idx: int, spec: CommandSpec, job: Job | None, cwd: Path, error: str | None = None, state_override: str | None = None) -> dict:
+            if job is None:
+                return {
+                    "index": idx,
+                    "name": spec.name or f"cmd-{idx + 1}",
+                    "command": spec.command,
+                    "job_id": None,
+                    "cwd": str(cwd),
+                    "state": state_override or "failed",
+                    "exit_code": None,
+                    "elapsed_seconds": 0.0,
+                    "stdout_tail": "",
+                    "stderr_tail": error or "",
+                    "error_highlights": None,
+                }
+            # 预判是否真正成功（排除 stop_reason 导致的非零语义终止）以决定 compact 尾部预算
+            done_ok = job.done.is_set() and job.stop_reason is None and job.proc.returncode == 0
+            tail = (800 if done_ok else 4000) if output_mode == "compact" else 6000
+            res = job.result(tail)
+            return {
+                "index": idx,
+                "name": spec.name or f"cmd-{idx + 1}",
+                "command": spec.command,
+                "job_id": res.job_id,
+                "cwd": res.cwd,
+                "state": res.state,
+                "exit_code": res.exit_code,
+                "elapsed_seconds": res.elapsed_seconds,
+                "stdout_tail": res.stdout_tail,
+                "stderr_tail": res.stderr_tail,
+                "error_highlights": res.error_highlights,
+            }
+
+        async def run_one(idx: int, spec: CommandSpec, cwd: Path) -> None:
+            nonlocal unspawned_failures
+            async with sem:
+                remaining = deadline - time.monotonic()
+                if not background and remaining <= 0.05:
+                    unspawned_failures += 1
+                    results[idx] = format_item(idx, spec, None, cwd, error="Not started: batch wait budget elapsed.", state_override="not_run")
+                    return
+                try:
+                    job = await jobs.spawn(
+                        spec.command, cwd, cid, scope.project,
+                        prepare_command=prepare_command, on_spawn=spawned_jobs.append,
+                    )
+                except Exception as exc:
+                    unspawned_failures += 1
+                    results[idx] = format_item(idx, spec, None, cwd, error=str(exc), state_override="failed")
+                    return
+                ensure_bound()
+                if not background:
+                    wait_for = max(0.0, deadline - time.monotonic())
+                    if wait_for > 0 and not job.done.is_set():
+                        with anyio.move_on_after(wait_for):
+                            await job.done.wait()
+                    await anyio.lowlevel.checkpoint_if_cancelled()
+                    results[idx] = format_item(idx, spec, job, cwd)
+                    return
+            # 后台模式在释放并发槽后再等共享秒挂检测窗口，避免阻塞其余命令启动
+            wait_for = max(0.0, deadline - time.monotonic())
+            if wait_for > 0 and not job.done.is_set():
+                with anyio.move_on_after(wait_for):
+                    await job.done.wait()
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            results[idx] = format_item(idx, spec, job, cwd)
+
+        tasks = [
+            asyncio.create_task(run_one(idx, spec, cwd))
+            for idx, (spec, cwd) in enumerate(zip(commands, resolved_cwds))
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.gather(*(jobs.stop(j) for j in list(spawned_jobs) if not j.done.is_set()), return_exceptions=True)
+            raise
+
+        items = [item for item in results if item is not None]
+        return {
+            "project": scope.project,
+            "output_mode": output_mode,
+            "summary": _summarize_command_items(items),
+            "results": items,
+        }
+
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
     async def command_status(
         job_id: str,
@@ -496,6 +691,44 @@ def register_commands(ctx):
             filter_pattern=filter_pattern,
             filter_regex=filter_regex,
         )
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+    async def commands_status(
+        job_ids: Annotated[list[str], Field(min_length=1, max_length=12)],
+        wait_seconds: Annotated[float, Field(ge=0, le=60)] = 0,
+        wait_mode: Literal["any", "all"] = "all",
+        tail_bytes: Annotated[int, Field(ge=1, le=LOG_LIMIT)] = 4000,
+        mode: Literal["tail", "head", "errors"] = "tail",
+    ) -> dict[str, Any]:
+        """Check status and logs of multiple background command jobs in one call (批量查询并等待多个后台命令作业，支持 wait_mode='any'|'all'，避免逐个轮询)."""
+        cid, _, _ = ctx.current_call()
+        looked_up = [jobs.lookup(jid, cid) for jid in job_ids]
+        effective_wait = min(wait_seconds, MAX_STATUS_WAIT_SECONDS)
+        pending = [job for job in looked_up if not job.done.is_set()]
+        if effective_wait > 0 and pending:
+            if wait_mode == "all":
+                with anyio.move_on_after(effective_wait):
+                    await asyncio.gather(*(job.done.wait() for job in pending))
+            else:
+                waiters = [asyncio.create_task(job.done.wait()) for job in pending]
+                try:
+                    done, remaining = await asyncio.wait(
+                        waiters, timeout=effective_wait, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in remaining:
+                        task.cancel()
+                    if remaining:
+                        await asyncio.gather(*remaining, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for task in waiters:
+                        task.cancel()
+                    await asyncio.gather(*waiters, return_exceptions=True)
+                    raise
+        results = [job.result(tail_bytes, mode=mode).model_dump() for job in looked_up]
+        return {
+            "summary": _summarize_command_items(results),
+            "results": results,
+        }
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     async def stop_command(job_id: str) -> CommandResult:

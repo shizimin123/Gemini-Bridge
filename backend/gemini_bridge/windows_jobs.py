@@ -130,7 +130,10 @@ def powershell_job(command):
         f"{header}"
         "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
         f"{load_source}"
-        ". ([ScriptBlock]::Create($source))\n"
+        "$global:LASTEXITCODE = 0\n"
+        "$global:__gb_ok = $true\n"
+        ". ([ScriptBlock]::Create(\"$source`n`$global:__gb_ok = `$?\"))\n"
+        "if (!$global:__gb_ok) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }\n"
         "if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
     )
     argv = [binary, "-NoProfile", "-NonInteractive", "-Command", script]

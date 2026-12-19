@@ -22,9 +22,9 @@ description: >-
 
 1. **先确认范围**：每次新对话首次访问或切换项目时，先调用 `file_access_scope` 获取当前聊天生效的本机项目目录（若当前聊天已在灵动岛绑定独立工作区，则以该会话绑定目录为准，否则为全局默认目录）、已登记工作区列表、Git 分支、未提交改动、项目说明文件和可用预设任务。
 2. **携带会话编号（`session_id`）**：用户在本聊天提供「会话编号」（例如 `GB-XXXX-XXXX-XXXX`）后，后续每次 MCP 工具调用（包括 `approval_status` 查询与取消）都须原样填入 `session_id` 参数；若工具提示缺少或无效会话编号，请用户点击灵动岛「填入凭证」并发送后再重试。
-3. **只读探查优先**：多关键词检索优先用 `batch_search` 并行查清（单次可用 `search_files` / `list_directory`），大文件先用 `file_outline` 获取类与方法行号后再用 `read_lines` / `read_project_files` / `read_file` 或 `git_read` 读取真实内容后再给方案或动手改代码。
-4. **精准修改与批量编辑**：修改已有文本/代码文件时优先使用 `apply_patch`（传入读取得到的 `expected_sha256`），新建或整文件写入使用 `write_file`；涉及多个文件时优先使用 `patch_project_files` 或 `write_project_files` 合并处理，减少工具往返与审批次数。
-5. **可控命令执行**：常规读写和 Git 查询优先使用专用文件与 Git 工具；确需运行测试、构建或脚本时调用 `run_command` 或 `run_task`，超时或后台任务使用 `command_status` 查看输出，必要时调用 `stop_command` 停止。
+3. **只读探查优先合并**：多关键词检索、文件名查找及只读 Git 调研（`mode="git"`）优先合并进单次 `batch_search`（最多 12 条并行查清，避免串行调用 `search_files` / `git_read`）；大文件先批量用 `file_outline` 获取类与方法行号，读 2 个及以上文件优先用 `read_project_files`（单文件再用 `read_lines` / `read_file`）。
+4. **精准修改与编辑后同轮校验**：单文件修改优先用 `apply_patch`（传入读取得到的 `expected_sha256`），新建或整文件写入用 `write_file`；涉及 2 个及以上文件时优先合并进 `patch_project_files` 或 `write_project_files`，若修改后需要立刻跑单测/构建/类型检查，直接传入可选 `verify` 参数在同一轮内完成校验。
+5. **并发命令执行**：单条命令用 `run_command` / `run_task`；需要跑 2 条及以上独立检查/构建/测试命令时，优先用 `run_commands` 一次并发执行（默认紧凑输出 `output_mode="compact"`），多个后台任务用 `commands_status(job_ids=..., wait_mode="any"|"all")` 统一等待，单作业用 `command_status`，必要时调用 `stop_command` 停止。
 6. **清晰配合本机审批**：若写文件、删除、Git 变更或运行命令返回 `status="pending"`，先简明说明将修改哪个本机项目路径或执行哪条命令，请用户在本机 Gemini Bridge 审批卡片中确认，再凭返回的请求 ID 调用 `approval_status` 获取结果。
 
 ## 多项目与路径边界

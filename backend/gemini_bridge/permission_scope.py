@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
+from .command_policy import command_prefix
+from .git_tools import parse_git_read_query
 from .i18n import t
 from .project_edit import Edit, PatchFile, batch_paths, batch_write_data, make_edit, plan_patches, read_text, unified
 from .project_registry import git
@@ -62,7 +64,9 @@ class Scope:
     targets: list
     impact: str
     command_prefix: str | None = None
+    command_prefixes: tuple[str | None, ...] | None = None
     window_identity: tuple[int, int, int, str] | None = None
+    verify_cwd: str | None = field(default=None, compare=False)
     impact_key: str | None = field(default=None, compare=False)
     impact_args: dict = field(default_factory=dict, compare=False)
 
@@ -91,9 +95,13 @@ class Scope:
         ]
         if "command" in self.permissions:
             command_mode = policy.get("command", "ask")
-            if (command_mode == "ask" and self.command_prefix is not None
-                and self.command_prefix in policy.get("commandAllowPrefixes", [])):
-                command_mode = "allow"
+            allowed_prefixes = policy.get("commandAllowPrefixes", [])
+            if command_mode == "ask":
+                if self.command_prefixes is not None:
+                    if self.command_prefixes and all(p is not None and p in allowed_prefixes for p in self.command_prefixes):
+                        command_mode = "allow"
+                elif self.command_prefix is not None and self.command_prefix in allowed_prefixes:
+                    command_mode = "allow"
             modes[self.permissions.index("command")] = command_mode
         return "deny" if "deny" in modes else "ask" if "ask" in modes else "allow"
 
@@ -160,9 +168,18 @@ def preview(action, args, scope, *, lang=None, allow_hints=False):
     paths = [Path(p) for p in scope.targets]
     signature = [[str(p), file_stamp(p)] for p in paths]
     if action in BATCH_EDIT_TOOLS:
-        return signature, batch_edit_diff(action, args, paths, signature, lang=lang, allow_hints=allow_hints)
+        diff_text = batch_edit_diff(action, args, paths, signature, lang=lang, allow_hints=allow_hints)
+        verify_cmd = args.get("verify")
+        if verify_cmd and not args.get("dry_run"):
+            verify_cwd = args.get("verify_cwd") or "."
+            compact_verify = " ".join(str(verify_cmd).split())
+            if len(compact_verify) > 300:
+                compact_verify = compact_verify[:297] + "…"
+            preview_line = f"\n[verify] {compact_verify} (cwd: {verify_cwd})"
+            diff_text = diff_text + preview_line
+        return signature, diff_text
     for p, entry in zip(paths, signature):
-        if p.is_dir() and action not in POWER and action != "run_command":
+        if p.is_dir() and action not in POWER and action not in ("run_command", "run_commands"):
             entry.append(tree_stamp(p))
             if action.startswith("git_") and (p / ".git").is_file():
                 for key in ("HEAD", "index", "config", "packed-refs", "refs"):
@@ -534,7 +551,20 @@ class Resolver:
             elif action == "file_outline":
                 paths = [self.projects.path(checkout, p) for p in a["paths"]]
             elif action == "batch_search":
-                paths = [self.projects.path(checkout, item.get("under", ".")) for item in a["queries"]]
+                paths = []
+                for item in a["queries"]:
+                    target_path = self.projects.path(checkout, item.get("under", "."))
+                    if item.get("mode") == "git":
+                        git_action, git_args = parse_git_read_query(item["query"], item.get("args"))
+                        _, git_paths = scoped_git(
+                            {"action": git_action, "args": git_args},
+                            target_path,
+                            self.projects,
+                            directory=self.store.directory,
+                        )
+                        paths.extend(git_paths)
+                    else:
+                        paths.append(target_path)
             else:
                 paths = [self.projects.path(checkout, a.get("path", a.get("under", ".")))]
             if action == "run_task":
@@ -553,6 +583,24 @@ class Resolver:
             elif action == "delete_file":
                 rights = ("read",) if a["mode"] == "preview" else ("delete",)
                 detail = a["mode"]
+            verify_cmd_prefix = None
+            verify_cwd_abs = None
+            impact_action_key = None
+            if action in BATCH_EDIT_TOOLS and a.get("verify") and not a.get("dry_run"):
+                verify_cmd = a["verify"]
+                if not isinstance(verify_cmd, str) or not verify_cmd.strip() or "\0" in verify_cmd:
+                    raise ValueError("Provide a non-empty verify command without NUL characters.")
+                if project_roots is None:
+                    project_roots = self.project_roots(checkouts)
+                verify_dir = self.projects.path(checkout, a.get("verify_cwd", "."))
+                if not verify_dir.is_dir() or self.owner(verify_dir, project_roots) != project:
+                    raise PermissionError("Verify working directory must belong to the registered project.")
+                rights = (*rights, "command")
+                verify_cmd_prefix = command_prefix(verify_cmd)
+                verify_cwd_abs = str(verify_dir)
+                compact_verify = " ".join(verify_cmd.split())
+                impact_args = {**impact_args, "command": compact_verify[:120]}
+                impact_action_key = f"approval.impact.{action}_verify"
         elif action in FILES or action == "move_file":
             values = (
                 a["paths"]
@@ -596,11 +644,14 @@ class Resolver:
         display_action = f"delete_file.{detail}" if action == "delete_file" else action
         return self.target_scope(
             project, rights, paths, action, detail, project_roots=project_roots,
-            impact_key=f"approval.impact.{display_action}", impact_args=impact_args,
+            impact_key=(impact_action_key if action in PROJECT_TOOLS and impact_action_key else f"approval.impact.{display_action}"),
+            impact_args=impact_args,
+            command_prefix=(verify_cmd_prefix if action in PROJECT_TOOLS else None),
+            verify_cwd=(verify_cwd_abs if action in PROJECT_TOOLS else None),
         )
 
     def target_scope(self, project, rights, paths, action, detail="", *, project_roots=None,
-                     impact_key=None, impact_args=None):
+                     impact_key=None, impact_args=None, command_prefix=None, verify_cwd=None):
         if project_roots is None:
             project_roots = self.project_roots(self.projects.checkouts)
         owners = {self.owner(p, project_roots) for p in paths}
@@ -608,5 +659,7 @@ class Resolver:
             raise PermissionError(t("approval.scope.same_project", directory=self.store.directory))
         return Scope(
             owners.pop(), rights, [str(p) for p in paths], (action + " " + detail).strip()[:1800],
+            command_prefix=command_prefix,
+            verify_cwd=verify_cwd,
             impact_key=impact_key, impact_args=impact_args or {},
         )
