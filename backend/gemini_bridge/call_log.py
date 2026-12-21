@@ -976,3 +976,10 @@ def log_http_request(method: str, path: str, status_code: int, elapsed_ms: int) 
         "elapsed_ms": elapsed_ms,
     }
     logger.info("[HTTP] %s %s", method, event["path"], extra={"call_event": event})
+
+
+def log_shell_pool(message: str, *, level: int = logging.INFO) -> None:
+    logger = _get_logger()
+    if not logger.isEnabledFor(level):
+        return
+    logger.log(level, "[SHELL-POOL] %s", _compact_text(message))

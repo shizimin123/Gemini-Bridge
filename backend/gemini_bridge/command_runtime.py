@@ -196,6 +196,7 @@ class Job:
     finished: float | None = None
     stop_reason: str | None = None
     windows_job: object | None = None
+    pooled_execution: object | None = None
 
     def result(
         self,
@@ -260,6 +261,23 @@ class CommandJobs:
         self.jobs = OrderedDict()
         self.starting = 0
         self._watch_tasks = set()
+        self._windows_pool = None
+
+    def start_background_prewarm(self) -> asyncio.Task | None:
+        if os.name != "nt":
+            return None
+        from . import windows_shell_pool
+
+        pool_binary = windows_shell_pool.resolve_pool_binary()
+        if pool_binary is None or windows_shell_pool.pool_target_size() <= 0:
+            return None
+        if self._windows_pool is None:
+            self._windows_pool = windows_shell_pool.WindowsShellPool()
+        pool = self._windows_pool
+        task = asyncio.create_task(pool.prewarm(pool_binary))
+        pool._prewarm_tasks.add(task)
+        task.add_done_callback(pool._prewarm_tasks.discard)
+        return task
 
     def _new_job_id(self) -> str:
         # 4 位去歧义短 ID 避免长上下文抄错（权限靠 cid 隔离，内存仅保留小窗口）。
@@ -303,6 +321,33 @@ class CommandJobs:
             options = {"start_new_session": True}
             handle = None
             if os.name == "nt":
+                from . import windows_shell_pool
+                pool_binary = windows_shell_pool.resolve_pool_binary()
+                if pool_binary is not None:
+                    if self._windows_pool is None:
+                        self._windows_pool = windows_shell_pool.WindowsShellPool()
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            execution = await self._windows_pool.acquire_and_dispatch(
+                                pool_binary, command, cwd, reply_env
+                            )
+                        except OSError as exc:
+                            formatted = _format_spawn_error(exc)
+                            if formatted is not None:
+                                raise formatted from exc
+                            raise
+                        job = Job(
+                            self._new_job_id(), cid, project, cwd, execution,
+                            windows_job=execution.worker.handle,
+                            pooled_execution=execution,
+                        )
+                        self.jobs[job.id] = job
+                        if on_spawn is not None:
+                            on_spawn(job)
+                        watch_task = asyncio.create_task(self.watch(job))
+                        self._watch_tasks.add(watch_task)
+                        watch_task.add_done_callback(self._watch_tasks.discard)
+                        return job
                 from . import windows_jobs
                 handle, argv = windows_jobs.powershell_job(command)
                 options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -367,7 +412,96 @@ class CommandJobs:
                     await self.stop(spawned[0])
             raise
 
+    async def _watch_pooled(self, job):
+        from .windows_shell_pool import drain_until_sentinel
+
+        execution = job.pooled_execution
+        worker = execution.worker
+        reusable = False
+        destroy_reason = "exited"
+        drains = asyncio.gather(
+            drain_until_sentinel(
+                worker.proc.stdout,
+                job.stdout,
+                execution.done_out_re,
+                exit_re=execution.exit_out_re,
+                log_limit=LOG_LIMIT,
+            ),
+            drain_until_sentinel(
+                worker.proc.stderr,
+                job.stderr,
+                execution.done_err_re,
+                log_limit=LOG_LIMIT,
+            ),
+        )
+        try:
+            (out_status, out_rc), (err_status, _) = await drains
+            if out_status == "done" and err_status == "done" and not execution.stopped:
+                execution.returncode = 0 if out_rc is None else out_rc
+                worker.uses += 1
+                reusable = True
+            else:
+                if not execution.stopped:
+                    deadline = time.monotonic() + WINDOWS_TERMINATE_TIMEOUT
+                    while worker.proc is not None and worker.proc.returncode is None and time.monotonic() < deadline:
+                        await asyncio.sleep(0.02)
+                    if worker.proc is not None and worker.proc.returncode is None:
+                        worker.terminate()
+                rc = worker.proc.returncode if worker.proc is not None else None
+                execution.returncode = rc if rc is not None else 1
+        except asyncio.CancelledError:
+            if job.stop_reason is None:
+                job.stop_reason = "failed"
+            destroy_reason = "cancelled"
+            reusable = False
+            raise
+        except Exception as exc:
+            if job.stop_reason is None:
+                job.stop_reason = "failed"
+            job.stderr.extend(str(exc).encode("utf-8", "replace"))
+            destroy_reason = "error"
+            reusable = False
+        finally:
+            if not drains.done():
+                worker.terminate()
+                drains.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await drains
+            if reusable and not execution.stopped and self._windows_pool is not None and worker.is_reusable():
+                # 释放前先解绑 job.windows_job，避免已结束的作业继续持有活跃池 worker 句柄。
+                job.windows_job = None
+                await self._windows_pool.release(worker)
+            else:
+                destroyed_pid = execution.pid
+                reason = "stopped" if execution.stopped else ("not_reusable" if reusable else destroy_reason)
+                handle = worker.handle
+                worker.terminate()
+                deadline = time.monotonic() + WINDOWS_TERMINATE_TIMEOUT
+                while time.monotonic() < deadline:
+                    proc_exited = worker.proc is None or worker.proc.returncode is not None
+                    job_empty = True
+                    if handle is not None:
+                        try:
+                            job_empty = not handle.active_processes()
+                        except Exception:
+                            job_empty = True
+                    if proc_exited and job_empty:
+                        break
+                    await asyncio.sleep(0.02)
+                worker.destroy()
+                if self._windows_pool is not None:
+                    self._windows_pool.notify_worker_destroyed(destroyed_pid, reason)
+            job.finished = time.monotonic()
+            job.done.set()
+            finished = [key for key, value in self.jobs.items() if value.done.is_set()]
+            for key in finished[:-MAX_HISTORY]:
+                self.jobs.pop(key, None)
+
     async def watch(self, job):
+        if job.pooled_execution is not None:
+            await self._watch_pooled(job)
+            return
+
         async def capture(stream, buffer):
             while chunk := await stream.read(8192):
                 buffer.extend(chunk)
@@ -429,6 +563,13 @@ class CommandJobs:
 
     async def stop(self, job, reason="cancelled"):
         if not job.done.is_set():
+            if job.pooled_execution is not None:
+                if job.stop_reason is None:
+                    job.stop_reason = reason
+                job.pooled_execution.stopped = True
+                job.pooled_execution.worker.terminate()
+                await asyncio.wait_for(job.done.wait(), 5)
+                return job.result()
             if job.proc.returncode is None and job.stop_reason is None:
                 job.stop_reason = reason
             if job.windows_job is not None:
@@ -453,6 +594,8 @@ class CommandJobs:
     async def shutdown(self):
         await asyncio.gather(*(self.stop(job) for job in list(self.jobs.values())
                                if not job.done.is_set()), return_exceptions=True)
+        if self._windows_pool is not None:
+            await self._windows_pool.close()
 
 
 def _summarize_command_items(items: list[dict]) -> dict:

@@ -249,10 +249,11 @@ class _AsyncPipeReader:
 class DirectWindowsProcess:
     """父进程直启并挂入 JobObject 的轻量进程包装，兼容 asyncio 子进程所需属性。"""
 
-    def __init__(self, pid: int, h_process: int, stdout_fp, stderr_fp):
+    def __init__(self, pid: int, h_process: int, stdout_fp, stderr_fp, stdin_fp=None):
         self.pid = pid
         self._h_process = h_process
         self._returncode: int | None = None
+        self.stdin = stdin_fp
         self.stdout = _AsyncPipeReader(stdout_fp)
         self.stderr = _AsyncPipeReader(stderr_fp)
 
@@ -274,6 +275,12 @@ class DirectWindowsProcess:
             raise ProcessLookupError("Process has already exited.") from exc
 
     def close(self):
+        if self.stdin is not None:
+            try:
+                self.stdin.close()
+            except OSError:
+                pass
+            self.stdin = None
         if self._h_process is not None:
             try:
                 win32api.CloseHandle(self._h_process)
@@ -284,7 +291,7 @@ class DirectWindowsProcess:
         self.stderr.close()
 
 
-def spawn_direct_process(argv, *, cwd, env, handle) -> DirectWindowsProcess:
+def spawn_direct_process(argv, *, cwd, env, handle, stdin_pipe: bool = False) -> DirectWindowsProcess:
     """以挂起方式直启子进程，隔离继承句柄并在恢复运行前绑定到 JobObject。"""
     kernel = _configure_kernel32()
     cmdline = subprocess.list2cmdline(argv)
@@ -300,23 +307,32 @@ def spawn_direct_process(argv, *, cwd, env, handle) -> DirectWindowsProcess:
         r_err, w_err = win32pipe.CreatePipe(None, 0)
         cleanup.callback(r_err.Close)
         cleanup.callback(w_err.Close)
-        h_nul = win32file.CreateFile(
-            "NUL",
-            win32con.GENERIC_READ,
-            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
-            None,
-            win32con.OPEN_EXISTING,
-            0,
-            None,
-        )
-        cleanup.callback(h_nul.Close)
-
-        for inh in (h_nul, w_out, w_err):
-            win32api.SetHandleInformation(inh, win32con.HANDLE_FLAG_INHERIT, win32con.HANDLE_FLAG_INHERIT)
-        for non_inh in (r_out, r_err):
-            win32api.SetHandleInformation(non_inh, win32con.HANDLE_FLAG_INHERIT, 0)
-
-        streams = [int(h_nul), int(w_out), int(w_err)]
+        r_in = w_in = h_nul = None
+        if stdin_pipe:
+            r_in, w_in = win32pipe.CreatePipe(None, 0)
+            cleanup.callback(r_in.Close)
+            cleanup.callback(w_in.Close)
+            for inh in (r_in, w_out, w_err):
+                win32api.SetHandleInformation(inh, win32con.HANDLE_FLAG_INHERIT, win32con.HANDLE_FLAG_INHERIT)
+            for non_inh in (w_in, r_out, r_err):
+                win32api.SetHandleInformation(non_inh, win32con.HANDLE_FLAG_INHERIT, 0)
+            streams = [int(r_in), int(w_out), int(w_err)]
+        else:
+            h_nul = win32file.CreateFile(
+                "NUL",
+                win32con.GENERIC_READ,
+                win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE,
+                None,
+                win32con.OPEN_EXISTING,
+                0,
+                None,
+            )
+            cleanup.callback(h_nul.Close)
+            for inh in (h_nul, w_out, w_err):
+                win32api.SetHandleInformation(inh, win32con.HANDLE_FLAG_INHERIT, win32con.HANDLE_FLAG_INHERIT)
+            for non_inh in (r_out, r_err):
+                win32api.SetHandleInformation(non_inh, win32con.HANDLE_FLAG_INHERIT, 0)
+            streams = [int(h_nul), int(w_out), int(w_err)]
         handle_array = (wintypes.HANDLE * len(streams))(*streams)
 
         size = ctypes.c_size_t()
@@ -363,10 +379,13 @@ def spawn_direct_process(argv, *, cwd, env, handle) -> DirectWindowsProcess:
             ctypes.byref(process),
         ))
 
-        # 子进程已继承写端，父进程提前关闭自身写端副本，确保子进程退出时管道可到达 EOF。
+        # 子进程已继承写端/读端，父进程提前关闭自身副本，确保子进程退出时管道可到达 EOF。
         w_out.Close()
         w_err.Close()
-        h_nul.Close()
+        if stdin_pipe:
+            r_in.Close()
+        else:
+            h_nul.Close()
 
         try:
             win32job.AssignProcessToJobObject(handle.job, int(process.hProcess))
@@ -387,7 +406,15 @@ def spawn_direct_process(argv, *, cwd, env, handle) -> DirectWindowsProcess:
         except BaseException:
             out_fp.close()
             raise
-        return DirectWindowsProcess(int(process.dwProcessId), int(process.hProcess), out_fp, err_fp)
+        in_fp = None
+        if stdin_pipe:
+            try:
+                in_fp = os.fdopen(msvcrt.open_osfhandle(w_in.Detach(), os.O_WRONLY), "wb", buffering=0)
+            except BaseException:
+                out_fp.close()
+                err_fp.close()
+                raise
+        return DirectWindowsProcess(int(process.dwProcessId), int(process.hProcess), out_fp, err_fp, stdin_fp=in_fp)
 
 
 if __name__ == "__main__":

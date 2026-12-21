@@ -122,7 +122,7 @@ class _HttpAccessLogMiddleware:
 
 def build_app(
     state, port, origin, *, power=False, plugins=None, nonce, auth_mode="oauth",
-    approval_wait=None,
+    approval_wait=None, prewarm_shell_pool=False,
 ):
     if auth_mode != "oauth":
         raise ValueError(f"Unsupported auth_mode: {auth_mode!r}")
@@ -217,6 +217,8 @@ def build_app(
     @contextlib.asynccontextmanager
     async def lifespan(app):
         async with original_lifespan(app) as value, admin.listen():
+            if prewarm_shell_pool and getattr(mcp, "command_jobs", None) is not None:
+                mcp.command_jobs.start_background_prewarm()
             cleanup_task = asyncio.create_task(cleanup())
             try:
                 yield value
@@ -243,7 +245,7 @@ def server(
     reap_dead_dirs(state / ".runs")
     app = build_app(
         state, port, origin, power=power, plugins=plugins, nonce=nonce,
-        auth_mode=auth_mode, approval_wait=approval_wait,
+        auth_mode=auth_mode, approval_wait=approval_wait, prewarm_shell_pool=True,
     )
     return uvicorn.Server(uvicorn.Config(
         app, host="127.0.0.1", port=port, access_log=False,
